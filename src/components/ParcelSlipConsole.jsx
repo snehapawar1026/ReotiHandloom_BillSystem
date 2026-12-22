@@ -76,8 +76,8 @@ export default function ParcelSlipConsole({
 
   // 2. Load persistent Sender settings
   const [activeSenderPreset, setActiveSenderPreset] = useState(() => {
-    if (systemMode === 'reoti' || systemMode === 'reoti_cn') return 'reoti';
-    if (systemMode === 'ambekar' || systemMode === 'ambekar_pn') return 'ambekar';
+    if (systemMode === 'reoti' || systemMode === 'reoti_cn' || systemMode === 'reoti_retail') return 'reoti';
+    if (systemMode === 'ambekar' || systemMode === 'ambekar_pn' || systemMode === 'ambekar_retail') return 'ambekar';
     try {
       const saved = localStorage.getItem('rh_parcel_sender_preset');
       if (saved && (saved === 'reoti' || saved === 'ambekar')) return saved;
@@ -193,11 +193,11 @@ export default function ParcelSlipConsole({
 
   const printAreaRef = useRef(null);
 
-  // 5. Aggregate all unique customers/parties from Database (Invoices & Ledger)
+  // 5. Aggregate all unique customers/parties from Database (Invoices & Ledger), sorted by Latest Bill first
   const allKnownParties = useMemo(() => {
     const partyMap = new Map();
 
-    const addParty = (name, phone, address, src = 'Invoice', storeMode = 'reoti') => {
+    const addParty = (name, phone, address, src = 'Invoice', storeMode = 'reoti', billMeta = null) => {
       const cleanName = (name || '').trim();
       const cleanPhone = (phone || '').trim();
       if (!cleanName && !cleanPhone) return;
@@ -221,60 +221,111 @@ export default function ParcelSlipConsole({
           pincode: parsedPincode,
           city: parsedCity,
           source: src,
-          storeMode: storeMode
+          storeMode: storeMode,
+          latestBillDate: billMeta?.date || '',
+          latestInvoiceNo: billMeta?.invoiceNo || '',
+          latestBillOrder: billMeta?.order ?? Number.MAX_SAFE_INTEGER,
+          isRecentBill: Boolean(billMeta)
         });
       } else {
         const existing = partyMap.get(key);
+        const isNewerBill = billMeta && (
+          !existing.isRecentBill ||
+          (billMeta.date || '') > (existing.latestBillDate || '') ||
+          ((billMeta.date || '') === (existing.latestBillDate || '') && (billMeta.order ?? Number.MAX_SAFE_INTEGER) < (existing.latestBillOrder ?? Number.MAX_SAFE_INTEGER))
+        );
         partyMap.set(key, {
           partyName: existing.partyName || cleanName,
-          mobile: existing.mobile || cleanPhone,
-          address: existing.address || rawAddr,
-          pincode: existing.pincode || parsedPincode,
+          mobile: isNewerBill ? (cleanPhone || existing.mobile) : (existing.mobile || cleanPhone),
+          address: isNewerBill ? (rawAddr || existing.address) : (existing.address || rawAddr),
+          pincode: isNewerBill ? (parsedPincode || existing.pincode) : (existing.pincode || parsedPincode),
           city: existing.city || parsedCity,
-          source: existing.source || src,
-          storeMode: existing.storeMode || storeMode
+          source: isNewerBill ? src : (existing.source || src),
+          storeMode: isNewerBill ? storeMode : (existing.storeMode || storeMode),
+          latestBillDate: isNewerBill ? (billMeta.date || '') : existing.latestBillDate,
+          latestInvoiceNo: isNewerBill ? (billMeta.invoiceNo || '') : existing.latestInvoiceNo,
+          latestBillOrder: isNewerBill ? (billMeta.order ?? Number.MAX_SAFE_INTEGER) : existing.latestBillOrder,
+          isRecentBill: existing.isRecentBill || Boolean(billMeta)
         });
       }
     };
 
+    // 1) Process Invoices FIRST so latest bills are tracked with exact recency
+    const effectiveInvoices = (allInvoices && allInvoices.length > 0) ? allInvoices : (dbInvoices && dbInvoices.length > 0 ? dbInvoices : invoices);
+    (effectiveInvoices || []).forEach((inv, idx) => {
+      const isCN = inv.isCreditNote || inv.storeMode === 'reoti_cn' || (inv.invoiceNo && inv.invoiceNo.includes('CN'));
+      const isPN = inv.isPurchaseNote || inv.storeMode === 'ambekar_pn' || (inv.invoiceNo && inv.invoiceNo.includes('PN'));
+      const isAmbekar = (inv.invoiceNo && (inv.invoiceNo.startsWith('AH-') || inv.invoiceNo.startsWith('AHR-'))) || inv.storeMode === 'ambekar' || inv.storeMode === 'ambekar_pn' || inv.storeMode === 'ambekar_retail';
+      const modeStr = isAmbekar ? 'ambekar' : 'reoti';
+      const billMeta = (!isCN && !isPN)
+        ? { date: inv.date || '', invoiceNo: inv.invoiceNo || '', order: idx }
+        : null;
+      addParty(inv.customerName, inv.customerPhone, inv.customerAddress, `${isAmbekar ? 'Ambekar' : 'Reoti'} #${inv.invoiceNo}`, modeStr, billMeta);
+    });
+
+    // 2) Enrich with saved Address Book & Custom Party Profiles
     (addressBook || []).forEach(item => {
       addParty(item.partyName, item.mobile, item.addressLine1 ? `${item.addressLine1} ${item.addressLine2 || ''} ${item.city || ''} ${item.pincode || ''}` : item.address, 'Address Book', 'saved');
     });
+    try {
+      const customProfilesStr = localStorage.getItem('rh_custom_customer_profiles');
+      const customProfiles = customProfilesStr ? JSON.parse(customProfilesStr) : [];
+      customProfiles.forEach(p => {
+        addParty(p.customerName, p.customerPhone, p.customerAddress, 'Party Profiles', p.storeMode || 'reoti');
+      });
+    } catch (e) {}
 
-    const effectiveInvoices = (allInvoices && allInvoices.length > 0) ? allInvoices : (invoices && invoices.length > 0 ? invoices : dbInvoices);
-    (effectiveInvoices || []).forEach(inv => {
-      const isAmbekar = (inv.invoiceNo && inv.invoiceNo.startsWith('AH-')) || inv.storeMode === 'ambekar' || inv.storeMode === 'ambekar_pn';
-      const modeStr = isAmbekar ? 'ambekar' : 'reoti';
-      addParty(inv.customerName, inv.customerPhone, inv.customerAddress, `${isAmbekar ? 'Ambekar' : 'Reoti'} #${inv.invoiceNo}`, modeStr);
-    });
-
+    // 3) Enrich with Ledger entries
     const effectiveLedger = (ledgerEntries && ledgerEntries.length > 0) ? ledgerEntries : dbLedger;
     (effectiveLedger || []).forEach(ent => {
       addParty(ent.partyName || ent.customerName, ent.customerPhone || ent.phone, ent.customerAddress || ent.address, 'Ledger', ent.storeMode || 'reoti');
     });
 
-    return Array.from(partyMap.values());
+    // Sort: latest billed customers at the very top (newest date first, then most recently created/updated)
+    return Array.from(partyMap.values()).sort((a, b) => {
+      if (a.isRecentBill !== b.isRecentBill) return a.isRecentBill ? -1 : 1;
+      if (a.isRecentBill && b.isRecentBill) {
+        const dateCmp = (b.latestBillDate || '').localeCompare(a.latestBillDate || '');
+        if (dateCmp !== 0) return dateCmp;
+        const orderCmp = (a.latestBillOrder ?? Number.MAX_SAFE_INTEGER) - (b.latestBillOrder ?? Number.MAX_SAFE_INTEGER);
+        if (orderCmp !== 0) return orderCmp;
+        const numA = parseInt((a.latestInvoiceNo || '').match(/(\d+)$/)?.[1] || '0', 10);
+        const numB = parseInt((b.latestInvoiceNo || '').match(/(\d+)$/)?.[1] || '0', 10);
+        if (numB !== numA) return numB - numA;
+      }
+      return (a.partyName || '').localeCompare(b.partyName || '');
+    });
   }, [invoices, allInvoices, ledgerEntries, dbInvoices, dbLedger, addressBook]);
+
+  const filteredKnownParties = useMemo(() => {
+    let list = allKnownParties;
+    if (partySourceFilter === 'reoti') {
+      list = list.filter(p => p.storeMode === 'reoti' || p.storeMode === 'reoti_retail' || p.source.toLowerCase().includes('reoti'));
+    } else if (partySourceFilter === 'ambekar') {
+      list = list.filter(p => p.storeMode === 'ambekar' || p.storeMode === 'ambekar_retail' || p.source.toLowerCase().includes('ambekar'));
+    }
+    return list;
+  }, [allKnownParties, partySourceFilter]);
+
+  const latestBilledParties = useMemo(() => {
+    return filteredKnownParties.filter(p => p.isRecentBill).slice(0, 4);
+  }, [filteredKnownParties]);
 
   // Filtered party suggestions based on current Name input
   const nameSuggestions = useMemo(() => {
-    let list = allKnownParties;
-    if (partySourceFilter === 'reoti') {
-      list = list.filter(p => p.storeMode === 'reoti' || p.source.toLowerCase().includes('reoti'));
-    } else if (partySourceFilter === 'ambekar') {
-      list = list.filter(p => p.storeMode === 'ambekar' || p.source.toLowerCase().includes('ambekar'));
-    }
+    const list = filteredKnownParties;
 
     if (!recipient.partyName || !recipient.partyName.trim()) {
-      return list.slice(0, 8);
+      return list.slice(0, 12);
     }
     const q = recipient.partyName.trim().toLowerCase();
     return list.filter(p => 
       p.partyName?.toLowerCase().includes(q) || 
       p.mobile?.toLowerCase().includes(q) ||
-      p.address?.toLowerCase().includes(q)
-    ).slice(0, 10);
-  }, [allKnownParties, recipient.partyName, partySourceFilter]);
+      p.address?.toLowerCase().includes(q) ||
+      p.latestInvoiceNo?.toLowerCase().includes(q)
+    ).slice(0, 12);
+  }, [filteredKnownParties, recipient.partyName]);
 
   // Filtered party suggestions based on current Phone input
   const phoneSuggestions = useMemo(() => {
@@ -307,7 +358,8 @@ export default function ParcelSlipConsole({
       mobile: party.mobile || prev.mobile,
       addressLine1: addr1,
       city: cityName || prev.city,
-      pincode: pin || prev.pincode
+      pincode: pin || prev.pincode,
+      orderRef: party.latestInvoiceNo || prev.orderRef
     }));
 
     setIsNameFocused(false);
@@ -2267,38 +2319,73 @@ export default function ParcelSlipConsole({
                 </button>
               </div>
 
-              {/* Party Name Input with Inline Auto-Suggest & Datalist */}
+              {/* Quick 1-Click Latest Billed Customers (No search needed) */}
+              {latestBilledParties.length > 0 && (
+                <div style={{
+                  background: 'rgba(212, 175, 55, 0.06)',
+                  border: '1px solid rgba(212, 175, 55, 0.25)',
+                  borderRadius: '8px',
+                  padding: '8px 10px'
+                }}>
+                  <div style={{ fontSize: '0.72rem', fontWeight: '700', color: 'var(--accent-gold)', marginBottom: '6px' }}>
+                    ⚡ Latest Bills (1-Click Auto-Fill):
+                  </div>
+                  <div className="d-flex flex-wrap gap-1">
+                    {latestBilledParties.map((party, idx) => (
+                      <button
+                        key={party.latestInvoiceNo || party.partyName || idx}
+                        type="button"
+                        onClick={() => handleSelectParty(party)}
+                        title={`${party.latestInvoiceNo || ''} (${party.latestBillDate || ''}) - ${party.address || ''}`}
+                        style={{
+                          background: idx === 0 ? 'rgba(16, 185, 129, 0.16)' : 'rgba(255, 255, 255, 0.05)',
+                          border: idx === 0 ? '1px solid rgba(16, 185, 129, 0.5)' : '1px solid var(--border-color)',
+                          color: idx === 0 ? '#34d399' : 'var(--text-primary)',
+                          borderRadius: '6px',
+                          padding: '4px 8px',
+                          fontSize: '0.74rem',
+                          fontWeight: '700',
+                          cursor: 'pointer',
+                          textAlign: 'left'
+                        }}
+                      >
+                        {idx === 0 ? '★ ' : ''}{party.partyName}
+                        {party.latestInvoiceNo && (
+                          <span style={{ fontWeight: '500', opacity: 0.8, marginLeft: '4px', fontSize: '0.68rem' }}>
+                            ({party.latestInvoiceNo})
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Party Name Input with Inline Auto-Suggest (Chrome autofill popup suppressed) */}
               <div style={{ position: 'relative' }}>
                 <label style={{ fontSize: '0.82rem', fontWeight: '700', color: 'var(--accent-gold)', marginBottom: '4px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span>Party / Customer Name (Type to Auto-Fill) <span style={{ color: '#ef4444' }}>*</span></span>
-                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 'normal' }}>⚡ Database Connected</span>
+                  <span>Party / Customer Name (Type to Search) <span style={{ color: '#ef4444' }}>*</span></span>
+                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 'normal' }}>⚡ Latest First</span>
                 </label>
                 
                 <input 
-                  type="text" 
-                  list="parcel-customer-names-list"
+                  type="text"
+                  name="rh_parcel_party_search"
                   value={recipient.partyName}
                   onChange={(e) => handlePartyNameChange(e.target.value)}
                   onFocus={() => setIsNameFocused(true)}
                   onBlur={() => setTimeout(() => setIsNameFocused(false), 250)}
-                  placeholder="Type name (e.g. Jagdamba Creation, Shilpa...)"
+                  placeholder="Type name to search or pick latest above..."
                   style={{ 
                     fontSize: '1.05rem', 
                     fontWeight: '800', 
                     letterSpacing: '0.3px',
                     borderColor: isNameFocused ? 'var(--accent-gold)' : ''
                   }}
-                  autoComplete="off"
+                  autoComplete="new-password"
+                  data-lpignore="true"
+                  data-form-type="other"
                 />
-
-                {/* Native Browser Datalist */}
-                <datalist id="parcel-customer-names-list">
-                  {allKnownParties.filter(c => c.partyName).map((c, i) => (
-                    <option key={i} value={c.partyName}>
-                      {c.mobile ? `Phone: ${c.mobile}` : ''} {c.address ? `| ${c.address}` : ''}
-                    </option>
-                  ))}
-                </datalist>
 
                 {/* Floating Suggestions Dropdown */}
                 {isNameFocused && nameSuggestions.length > 0 && (
@@ -2313,11 +2400,11 @@ export default function ParcelSlipConsole({
                     boxShadow: '0 10px 25px rgba(0,0,0,0.5)',
                     zIndex: 100,
                     marginTop: '4px',
-                    maxHeight: '260px',
+                    maxHeight: '280px',
                     overflowY: 'auto'
                   }}>
                     <div style={{ padding: '6px 12px', background: 'rgba(212, 175, 55, 0.12)', fontSize: '0.75rem', fontWeight: '700', color: 'var(--accent-gold)', borderBottom: '1px solid var(--border-color)' }}>
-                      📋 Database Matches (Click to auto-fill address & phone):
+                      📋 Latest Bills & Database Matches (Click to auto-fill):
                     </div>
                     {nameSuggestions.map((party, idx) => (
                       <div 
@@ -2330,14 +2417,20 @@ export default function ParcelSlipConsole({
                           transition: 'background 0.2s',
                           display: 'flex',
                           justifyContent: 'space-between',
-                          alignItems: 'center'
+                          alignItems: 'center',
+                          backgroundColor: idx === 0 && party.isRecentBill && !recipient.partyName.trim() ? 'rgba(16, 185, 129, 0.08)' : 'transparent'
                         }}
                         onMouseEnter={(e) => e.currentTarget.style.backgroundColor = 'rgba(212, 175, 55, 0.2)'}
-                        onMouseLeave={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
+                        onMouseLeave={(e) => e.currentTarget.style.backgroundColor = (idx === 0 && party.isRecentBill && !recipient.partyName.trim() ? 'rgba(16, 185, 129, 0.08)' : 'transparent')}
                       >
                         <div style={{ flex: 1, paddingRight: '10px' }}>
-                          <div style={{ fontWeight: '800', fontSize: '0.98rem', color: 'var(--accent-gold)' }}>
-                            {party.partyName}
+                          <div style={{ fontWeight: '800', fontSize: '0.98rem', color: 'var(--accent-gold)', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                            <span>{party.partyName}</span>
+                            {idx === 0 && party.isRecentBill && !recipient.partyName.trim() && (
+                              <span style={{ fontSize: '0.65rem', backgroundColor: 'rgba(16, 185, 129, 0.2)', color: '#34d399', padding: '1px 6px', borderRadius: '4px', fontWeight: '700' }}>
+                                LATEST BILL
+                              </span>
+                            )}
                           </div>
                           <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '320px' }}>
                             {party.address || 'No address saved'}
@@ -2346,7 +2439,7 @@ export default function ParcelSlipConsole({
                         <div className="text-right" style={{ whiteSpace: 'nowrap' }}>
                           <div style={{ fontWeight: '700', fontSize: '0.85rem' }}>📞 {party.mobile || 'No Phone'}</div>
                           <span style={{ fontSize: '0.68rem', backgroundColor: 'rgba(255,255,255,0.08)', padding: '2px 6px', borderRadius: '4px', color: 'var(--text-muted)' }}>
-                            {party.source}
+                            {party.source}{party.latestBillDate ? ` • ${party.latestBillDate}` : ''}
                           </span>
                         </div>
                       </div>
@@ -3106,9 +3199,9 @@ export default function ParcelSlipConsole({
             display: block !important;
           }
           .parcel-slip-wrapper-sheet {
-            height: 290mm !important;
-            min-height: 290mm !important;
-            max-height: 290mm !important;
+            height: 285mm !important;
+            min-height: 285mm !important;
+            max-height: 285mm !important;
             width: 100% !important;
             display: flex !important;
             flex-direction: column !important;
@@ -3131,9 +3224,9 @@ export default function ParcelSlipConsole({
             break-after: avoid !important;
           }
           .duplex-blank-spacer {
-            height: 290mm !important;
-            min-height: 290mm !important;
-            max-height: 290mm !important;
+            height: 285mm !important;
+            min-height: 285mm !important;
+            max-height: 285mm !important;
             width: 100% !important;
             background: #ffffff !important;
             background-color: #ffffff !important;

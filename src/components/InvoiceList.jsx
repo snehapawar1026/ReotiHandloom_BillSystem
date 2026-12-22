@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { Search, Eye, Edit3, Trash2, Download, Plus, FileText, Calendar, CreditCard, User, Phone, MapPin } from 'lucide-react';
-import { formatCurrency } from '../utils';
+import { formatCurrency, formatDisplayDate, isCreditNoteDoc, getInvoiceSareeQty, matchCreditNoteToInvoice } from '../utils';
 
-export default function InvoiceList({ invoices = [], onSelectInvoice, onEditInvoice, onDeleteInvoice, onSaveInvoice, onViewInLedger }) {
+export default function InvoiceList({ invoices = [], allInvoices = [], systemMode = 'reoti', onSelectInvoice, onEditInvoice, onDeleteInvoice, onSaveInvoice, onViewInLedger }) {
 
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
@@ -27,36 +28,188 @@ export default function InvoiceList({ invoices = [], onSelectInvoice, onEditInvo
     remarks: 'Manual Past Bill Entry'
   });
 
-  const handleSettleUdhar = (inv) => {
-    const grandTotal = parseFloat(inv.grandTotal) || 0;
-    const currentPaid = inv.paidAmount !== undefined && inv.paidAmount !== null ? parseFloat(inv.paidAmount) : (inv.paymentStatus === 'Unpaid' ? 0 : grandTotal);
-    const currentDue = inv.dueAmount !== undefined && inv.dueAmount !== null ? parseFloat(inv.dueAmount) : Math.max(0, grandTotal - currentPaid);
+  // Collect Credit Notes (from allInvoices/invoices) so Reoti Tax Invoices reflect linked CN adjustments
+  const creditNotesList = useMemo(() => {
+    const map = new Map();
+    const combined = [...(allInvoices || []), ...(invoices || [])];
+    combined.forEach(doc => {
+      if (isCreditNoteDoc(doc) && doc.invoiceNo) {
+        map.set(doc.invoiceNo, doc);
+      }
+    });
+    return Array.from(map.values());
+  }, [allInvoices, invoices]);
 
-    const input = window.prompt(`Invoice #${inv.invoiceNo} (${inv.customerName || 'Customer'})\n----------------------------------------\nGrand Total: ₹${grandTotal.toFixed(2)}\nPaid So Far: ₹${currentPaid.toFixed(2)}\nRemaining Balance Due: ₹${currentDue.toFixed(2)}\n\nEnter payment amount received now (₹):`, currentDue);
-    
-    if (input === null) return;
-    const addAmt = parseFloat(input);
-    if (isNaN(addAmt) || addAmt <= 0) {
-      alert("Please enter a valid numeric payment amount.");
-      return;
+  // Compute linked Credit Note & effective balance metrics per invoice
+  const invoiceMetricsMap = useMemo(() => {
+    const map = new Map();
+    const canLinkCN = systemMode === 'reoti' || systemMode === 'reoti_gst';
+
+    invoices.forEach(inv => {
+      const isCN = isCreditNoteDoc(inv);
+      const isPN = inv.isPurchaseNote || (inv.invoiceNo && inv.invoiceNo.includes('PN'));
+      const linkedCNs = (!isCN && !isPN && canLinkCN)
+        ? creditNotesList.filter(cn => matchCreditNoteToInvoice(cn, inv))
+        : [];
+
+      const cnTotal = linkedCNs.reduce((s, cn) => s + (parseFloat(cn.grandTotal) || 0), 0);
+      const cnQty = linkedCNs.reduce((s, cn) => s + getInvoiceSareeQty(cn), 0);
+      const invQty = getInvoiceSareeQty(inv);
+      const netQty = isCN ? invQty : (invQty - cnQty);
+
+      const grandTotal = parseFloat(inv.grandTotal) || 0;
+      const advanceAdjusted = parseFloat(inv.advanceAdjusted) || 0;
+      const netAfterCN = Math.max(0, grandTotal - cnTotal);
+      const netPayable = Math.max(0, grandTotal - advanceAdjusted - cnTotal);
+      const paidVal = (inv.paidAmount !== undefined && inv.paidAmount !== null && inv.paidAmount !== '')
+        ? parseFloat(inv.paidAmount)
+        : (inv.paymentStatus === 'Unpaid' ? 0 : Math.max(0, grandTotal - advanceAdjusted));
+      const dueAmt = Math.max(0, netPayable - paidVal);
+      const excessPaid = Math.max(0, paidVal - netPayable);
+
+      let effectiveStatus = inv.paymentStatus || 'Paid';
+      if (!isCN) {
+        if (dueAmt <= 0) effectiveStatus = 'Paid';
+        else if (paidVal > 0 || cnTotal > 0) effectiveStatus = 'Partial';
+        else effectiveStatus = 'Unpaid';
+      }
+
+      map.set(inv.invoiceNo, {
+        isCN,
+        isPN,
+        linkedCNs,
+        cnTotal,
+        cnQty,
+        invQty,
+        netQty,
+        grandTotal,
+        advanceAdjusted,
+        netAfterCN,
+        netPayable,
+        paidVal,
+        dueAmt,
+        excessPaid,
+        effectiveStatus
+      });
+    });
+
+    return map;
+  }, [invoices, creditNotesList, systemMode]);
+
+  // State for Settle Balance & Editable Settlement Date Modal
+  const [settleModalInv, setSettleModalInv] = useState(null);
+  const [settleForm, setSettleForm] = useState({
+    amount: '',
+    date: new Date().toISOString().split('T')[0],
+    mode: 'Cash',
+    note: ''
+  });
+  const [editableSettlements, setEditableSettlements] = useState([]);
+
+  const openSettleModal = (inv) => {
+    const m = invoiceMetricsMap.get(inv.invoiceNo);
+    const currentPaid = m ? m.paidVal : (parseFloat(inv.paidAmount) || 0);
+    const currentDue = m ? m.dueAmt : Math.max(0, (parseFloat(inv.grandTotal) || 0) - currentPaid);
+    const todayStr = new Date().toISOString().split('T')[0];
+
+    let existingList = [];
+    if (Array.isArray(inv.settlements) && inv.settlements.length > 0) {
+      existingList = inv.settlements.map((s, idx) => ({
+        id: s.id || `stl_${idx}_${Date.now()}`,
+        date: s.date || inv.lastSettlementDate || inv.date || todayStr,
+        amount: s.amount !== undefined ? s.amount : 0,
+        mode: s.mode || inv.paymentMode || 'Cash',
+        note: s.note || ''
+      }));
+    } else if (currentPaid > 0) {
+      existingList = [{
+        id: `stl_legacy_${Date.now()}`,
+        date: inv.lastSettlementDate || inv.date || todayStr,
+        amount: currentPaid,
+        mode: inv.paymentMode || 'Cash',
+        note: 'Initial / Prior Payment'
+      }];
     }
 
-    const newPaid = Math.min(grandTotal, currentPaid + addAmt);
-    const newDue = Math.max(0, grandTotal - newPaid);
-    const newStatus = newDue === 0 ? 'Paid' : 'Partial';
+    setEditableSettlements(existingList);
+    setSettleForm({
+      amount: currentDue > 0 ? String(currentDue) : '',
+      date: todayStr,
+      mode: inv.paymentMode || 'Cash',
+      note: ''
+    });
+    setSettleModalInv(inv);
+  };
 
-    const todayStr = new Date().toISOString().split('T')[0];
+  const commitSettlementsToInvoice = (inv, settlementsList, extraRemarks = '') => {
+    const m = invoiceMetricsMap.get(inv.invoiceNo);
+    const grandTotal = m ? m.grandTotal : (parseFloat(inv.grandTotal) || 0);
+    const cnTotal = m ? m.cnTotal : 0;
+    const netPayable = m ? m.netPayable : Math.max(0, grandTotal - (parseFloat(inv.advanceAdjusted) || 0) - cnTotal);
+
+    const sanitizedList = settlementsList
+      .map(s => ({
+        ...s,
+        amount: Math.max(0, parseFloat(s.amount) || 0),
+        date: s.date || new Date().toISOString().split('T')[0],
+        mode: s.mode || inv.paymentMode || 'Cash',
+        note: s.note || ''
+      }))
+      .filter(s => s.amount > 0);
+
+    const rawPaid = sanitizedList.reduce((sum, s) => sum + s.amount, 0);
+    const newPaid = Math.min(netPayable, rawPaid);
+    const newDue = Math.max(0, netPayable - newPaid);
+    const newStatus = newDue <= 0 ? 'Paid' : (newPaid > 0 ? 'Partial' : 'Unpaid');
+    const lastSettlementDate = sanitizedList.length > 0 ? sanitizedList[sanitizedList.length - 1].date : '';
+
     const updatedInvoice = {
       ...inv,
       paidAmount: newPaid,
       dueAmount: newDue,
       paymentStatus: newStatus,
-      remarks: inv.remarks ? `${inv.remarks} | Recd ₹${addAmt} on ${todayStr}` : `Recd ₹${addAmt} on ${todayStr}`
+      settlements: sanitizedList,
+      lastSettlementDate,
+      isEditing: true,
+      skipInventoryUpdate: true,
+      remarks: extraRemarks ? (inv.remarks ? `${inv.remarks} | ${extraRemarks}` : extraRemarks) : inv.remarks
     };
 
     if (onSaveInvoice) {
       onSaveInvoice(updatedInvoice, false);
     }
+    setSettleModalInv(null);
+  };
+
+  const handleAddSettlementSubmit = (e) => {
+    e.preventDefault();
+    if (!settleModalInv) return;
+
+    const addAmt = parseFloat(settleForm.amount);
+    if (isNaN(addAmt) || addAmt <= 0) {
+      alert("Please enter a valid numeric payment amount.");
+      return;
+    }
+    if (!settleForm.date) {
+      alert("Please select or enter a settlement date.");
+      return;
+    }
+
+    const newEntry = {
+      id: `stl_${Date.now()}`,
+      date: settleForm.date,
+      amount: addAmt,
+      mode: settleForm.mode || 'Cash',
+      note: settleForm.note || ''
+    };
+    const nextList = [...editableSettlements, newEntry];
+    const remarkText = `Recd ₹${addAmt} on ${settleForm.date} (${newEntry.mode})`;
+    commitSettlementsToInvoice(settleModalInv, nextList, remarkText);
+  };
+
+  const handleSaveEditedSettlements = () => {
+    if (!settleModalInv) return;
+    commitSettlementsToInvoice(settleModalInv, editableSettlements, '');
   };
 
   // Submit manual past bill
@@ -125,12 +278,17 @@ export default function InvoiceList({ invoices = [], onSelectInvoice, onEditInvo
 
   // 1. Process filtering operations
   const filteredInvoices = invoices.filter(inv => {
+    const m = invoiceMetricsMap.get(inv.invoiceNo);
     const term = searchTerm.toLowerCase();
+    const matchLinkedCN = m?.linkedCNs?.some(cn => cn.invoiceNo && cn.invoiceNo.toLowerCase().includes(term));
     const matchSearch = inv.invoiceNo.toLowerCase().includes(term) ||
                         (inv.customerName && inv.customerName.toLowerCase().includes(term)) ||
-                        (inv.customerPhone && inv.customerPhone.includes(term));
+                        (inv.customerPhone && inv.customerPhone.includes(term)) ||
+                        (inv.originalInvoiceNo && inv.originalInvoiceNo.toLowerCase().includes(term)) ||
+                        matchLinkedCN;
                         
-    const matchStatus = statusFilter === 'All' || inv.paymentStatus === statusFilter;
+    const statusToCompare = m ? m.effectiveStatus : inv.paymentStatus;
+    const matchStatus = statusFilter === 'All' || statusToCompare === statusFilter;
     const matchMode = modeFilter === 'All' || inv.paymentMode === modeFilter;
     
     let matchDate = true;
@@ -219,10 +377,213 @@ export default function InvoiceList({ invoices = [], onSelectInvoice, onEditInvo
         </div>
       </div>
 
+      {/* Modal for Settle Balance & Editable Settlement Dates */}
+      {settleModalInv && createPortal((() => {
+        const m = invoiceMetricsMap.get(settleModalInv.invoiceNo);
+        const grandTotal = m ? m.grandTotal : (parseFloat(settleModalInv.grandTotal) || 0);
+        const cnTotal = m ? m.cnTotal : 0;
+        const netPayable = m ? m.netPayable : Math.max(0, grandTotal - (parseFloat(settleModalInv.advanceAdjusted) || 0));
+        const editedPaidSum = editableSettlements.reduce((s, x) => s + (parseFloat(x.amount) || 0), 0);
+        const currentDueInModal = Math.max(0, netPayable - editedPaidSum);
+
+        return (
+          <div className="modal-overlay no-print" style={{ zIndex: 9999 }} onClick={() => setSettleModalInv(null)}>
+            <div className="modal-content" style={{ maxWidth: '660px', width: '94%', maxHeight: '90vh', overflowY: 'auto' }} onClick={(e) => e.stopPropagation()}>
+              <div className="modal-header d-flex justify-between align-center">
+                <h3 className="brand-heading d-flex align-center gap-2" style={{ color: 'var(--accent-gold)' }}>
+                  <Calendar size={20} /> Settle Balance & Settlement Date — #{settleModalInv.invoiceNo}
+                </h3>
+                <button className="btn btn-secondary btn-sm" onClick={() => setSettleModalInv(null)}>✕</button>
+              </div>
+
+              <div style={{ padding: '20px' }} className="d-flex flex-column gap-4">
+                <div style={{ background: 'rgba(255,255,255,0.03)', border: '1px solid var(--border-color)', borderRadius: '8px', padding: '12px' }}>
+                  <div className="d-flex justify-between align-center flex-wrap gap-2">
+                    <div>
+                      <strong style={{ fontSize: '1rem' }}>{settleModalInv.customerName || 'Walk-in Customer'}</strong>
+                      <div className="text-muted" style={{ fontSize: '0.8rem' }}>Bill Date: {formatDisplayDate(settleModalInv.date)}</div>
+                    </div>
+                    <div className="text-right" style={{ fontSize: '0.85rem' }}>
+                      <div>Bill Total: <strong>{formatCurrency(grandTotal)}</strong></div>
+                      {cnTotal > 0 && <div style={{ color: '#f87171' }}>CN Adjusted: <strong>-{formatCurrency(cnTotal)}</strong></div>}
+                      <div>Net Payable: <strong style={{ color: 'var(--accent-gold)' }}>{formatCurrency(netPayable)}</strong></div>
+                      <div>Paid: <strong style={{ color: '#10b981' }}>{formatCurrency(editedPaidSum)}</strong> | Due: <strong style={{ color: '#ef4444' }}>{formatCurrency(currentDueInModal)}</strong></div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Add New Settlement Payment */}
+                <form onSubmit={handleAddSettlementSubmit} style={{ border: '1px solid rgba(16, 185, 129, 0.3)', borderRadius: '8px', padding: '14px', background: 'rgba(16, 185, 129, 0.04)' }}>
+                  <h4 style={{ fontSize: '0.92rem', color: '#10b981', marginBottom: '10px', fontWeight: '700' }}>
+                    + Record New Payment / Settlement
+                  </h4>
+                  <div className="grid-2" style={{ gap: '12px', marginBottom: '10px' }}>
+                    <div>
+                      <label style={{ fontSize: '0.8rem', fontWeight: '600', display: 'block', marginBottom: '4px' }}>
+                        Amount Received (₹) *
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        className="input-field w-full"
+                        placeholder="0.00"
+                        value={settleForm.amount}
+                        onChange={(e) => setSettleForm({ ...settleForm, amount: e.target.value })}
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '0.8rem', fontWeight: '600', display: 'block', marginBottom: '4px', color: 'var(--accent-gold)' }}>
+                        Settlement Date (Editable) *
+                      </label>
+                      <input
+                        type="date"
+                        className="input-field w-full"
+                        value={settleForm.date}
+                        onChange={(e) => setSettleForm({ ...settleForm, date: e.target.value })}
+                        required
+                      />
+                    </div>
+                  </div>
+                  <div className="grid-2" style={{ gap: '12px', marginBottom: '12px' }}>
+                    <div>
+                      <label style={{ fontSize: '0.8rem', fontWeight: '600', display: 'block', marginBottom: '4px' }}>
+                        Payment Mode
+                      </label>
+                      <select
+                        className="input-field w-full"
+                        value={settleForm.mode}
+                        onChange={(e) => setSettleForm({ ...settleForm, mode: e.target.value })}
+                      >
+                        <option value="Cash">Cash</option>
+                        <option value="UPI">UPI</option>
+                        <option value="Net Banking">Net Banking</option>
+                        <option value="Card">Card</option>
+                        <option value="Cheque">Cheque</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label style={{ fontSize: '0.8rem', fontWeight: '600', display: 'block', marginBottom: '4px' }}>
+                        Note / Reference (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        className="input-field w-full"
+                        placeholder="e.g. UTR / Cheque No."
+                        value={settleForm.note}
+                        onChange={(e) => setSettleForm({ ...settleForm, note: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                  <div className="d-flex justify-end">
+                    <button type="submit" className="btn btn-emerald btn-sm" style={{ fontWeight: '700' }}>
+                      💾 Save Settlement with Date
+                    </button>
+                  </div>
+                </form>
+
+                {/* Existing Settlement History (Editable Dates & Amounts) */}
+                {editableSettlements.length > 0 && (
+                  <div style={{ border: '1px solid var(--border-color)', borderRadius: '8px', padding: '14px' }}>
+                    <div className="d-flex justify-between align-center mb-2">
+                      <h4 style={{ fontSize: '0.92rem', color: 'var(--accent-gold)', fontWeight: '700', margin: 0 }}>
+                        Settlement History (Dates & Amounts Editable)
+                      </h4>
+                    </div>
+                    <div className="d-flex flex-column gap-2">
+                      {editableSettlements.map((stl, idx) => (
+                        <div key={stl.id || idx} className="d-flex gap-2 align-center flex-wrap" style={{ background: 'rgba(255,255,255,0.02)', padding: '8px', borderRadius: '6px', border: '1px solid var(--border-color)' }}>
+                          <div style={{ flex: '1 1 135px' }}>
+                            <label style={{ fontSize: '0.7rem', display: 'block' }} className="text-muted">Date</label>
+                            <input
+                              type="date"
+                              className="input-field w-full"
+                              value={stl.date}
+                              onChange={(e) => {
+                                const next = [...editableSettlements];
+                                next[idx] = { ...next[idx], date: e.target.value };
+                                setEditableSettlements(next);
+                              }}
+                            />
+                          </div>
+                          <div style={{ flex: '1 1 110px' }}>
+                            <label style={{ fontSize: '0.7rem', display: 'block' }} className="text-muted">Amount (₹)</label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              className="input-field w-full"
+                              value={stl.amount}
+                              onChange={(e) => {
+                                const next = [...editableSettlements];
+                                next[idx] = { ...next[idx], amount: e.target.value };
+                                setEditableSettlements(next);
+                              }}
+                            />
+                          </div>
+                          <div style={{ flex: '1 1 110px' }}>
+                            <label style={{ fontSize: '0.7rem', display: 'block' }} className="text-muted">Mode</label>
+                            <select
+                              className="input-field w-full"
+                              value={stl.mode || 'Cash'}
+                              onChange={(e) => {
+                                const next = [...editableSettlements];
+                                next[idx] = { ...next[idx], mode: e.target.value };
+                                setEditableSettlements(next);
+                              }}
+                            >
+                              <option value="Cash">Cash</option>
+                              <option value="UPI">UPI</option>
+                              <option value="Net Banking">Net Banking</option>
+                              <option value="Card">Card</option>
+                              <option value="Cheque">Cheque</option>
+                            </select>
+                          </div>
+                          <div style={{ flex: '1 1 130px' }}>
+                            <label style={{ fontSize: '0.7rem', display: 'block' }} className="text-muted">Note</label>
+                            <input
+                              type="text"
+                              className="input-field w-full"
+                              value={stl.note || ''}
+                              placeholder="Note..."
+                              onChange={(e) => {
+                                const next = [...editableSettlements];
+                                next[idx] = { ...next[idx], note: e.target.value };
+                                setEditableSettlements(next);
+                              }}
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-rose btn-sm"
+                            style={{ marginTop: '14px' }}
+                            title="Delete this settlement entry"
+                            onClick={() => setEditableSettlements(editableSettlements.filter((_, i) => i !== idx))}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="d-flex justify-end gap-2 mt-3">
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => setSettleModalInv(null)}>
+                        Cancel
+                      </button>
+                      <button type="button" className="btn btn-primary btn-sm" style={{ fontWeight: '700' }} onClick={handleSaveEditedSettlements}>
+                        💾 Update Settlement Dates
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })(), document.body)}
+
       {/* Modal for Manual Old Past Bill Entry */}
-      {isManualModalOpen && (
-        <div className="modal-overlay no-print">
-          <div className="modal-content" style={{ maxWidth: '620px', width: '92%' }}>
+      {isManualModalOpen && createPortal(
+        <div className="modal-overlay no-print" style={{ zIndex: 9999 }} onClick={() => setIsManualModalOpen(false)}>
+          <div className="modal-content" style={{ maxWidth: '620px', width: '92%' }} onClick={(e) => e.stopPropagation()}>
             <div className="modal-header d-flex justify-between align-center">
               <h3 className="brand-heading d-flex align-center gap-2" style={{ color: 'var(--accent-gold)' }}>
                 <FileText size={20} /> Add Old / Past Bill Entry (पुराना बिल)
@@ -405,7 +766,8 @@ export default function InvoiceList({ invoices = [], onSelectInvoice, onEditInvo
               </div>
             </form>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* Advanced filters card */}
@@ -479,6 +841,35 @@ export default function InvoiceList({ invoices = [], onSelectInvoice, onEditInvo
 
       {/* Database log table */}
       <div className="glass-card table-container">
+        <div className="d-flex justify-between align-center p-3 border-bottom flex-wrap gap-2">
+          <div className="d-flex align-center gap-3">
+            <span style={{ fontSize: '0.9rem', fontWeight: '700', color: 'var(--accent-gold)' }}>
+              Filtered Records: {filteredInvoices.length} Bills
+            </span>
+            <span className="badge" style={{ backgroundColor: 'rgba(245, 158, 11, 0.2)', color: '#f59e0b', fontWeight: '800', fontSize: '0.82rem', padding: '4px 10px', borderRadius: '12px' }}>
+              Total Sarees: {filteredInvoices.reduce((sum, inv) => {
+                const m = invoiceMetricsMap.get(inv.invoiceNo);
+                if (m) {
+                  return sum + (m.isCN ? -m.invQty : m.netQty);
+                }
+                const isCN = isCreditNoteDoc(inv);
+                const mult = isCN ? -1 : 1;
+                return sum + (mult * getInvoiceSareeQty(inv));
+              }, 0)} Pcs
+            </span>
+          </div>
+          <span className="text-muted" style={{ fontSize: '0.8rem' }}>
+            Total Value: {formatCurrency(filteredInvoices.reduce((sum, inv) => {
+              const m = invoiceMetricsMap.get(inv.invoiceNo);
+              if (m) {
+                return sum + (m.isCN ? -m.grandTotal : m.netAfterCN);
+              }
+              const isCN = isCreditNoteDoc(inv);
+              const mult = isCN ? -1 : 1;
+              return sum + (mult * (parseFloat(inv.grandTotal) || 0));
+            }, 0))}
+          </span>
+        </div>
         <table className="custom-table">
           <thead>
             <tr>
@@ -486,6 +877,7 @@ export default function InvoiceList({ invoices = [], onSelectInvoice, onEditInvo
               <th>Date</th>
               <th>Customer Details</th>
               <th>Original Invoice / Reason</th>
+              <th className="text-center" style={{ color: 'var(--accent-gold)' }}>Sarees / Qty</th>
               <th className="text-right">Net Amount</th>
               <th>Method</th>
               <th>Status</th>
@@ -494,8 +886,20 @@ export default function InvoiceList({ invoices = [], onSelectInvoice, onEditInvo
           </thead>
           <tbody>
             {filteredInvoices.map((inv) => {
-              const isCN = inv.isCreditNote || (inv.invoiceNo && inv.invoiceNo.includes('CN'));
-              const isPN = inv.isPurchaseNote || (inv.invoiceNo && inv.invoiceNo.includes('PN'));
+              const m = invoiceMetricsMap.get(inv.invoiceNo);
+              const isCN = m ? m.isCN : isCreditNoteDoc(inv);
+              const isPN = m ? m.isPN : (inv.isPurchaseNote || (inv.invoiceNo && inv.invoiceNo.includes('PN')));
+              const linkedCNs = m ? m.linkedCNs : [];
+              const cnTotal = m ? m.cnTotal : 0;
+              const cnQty = m ? m.cnQty : 0;
+              const sareeQty = m ? m.invQty : getInvoiceSareeQty(inv);
+              const netQty = m ? m.netQty : sareeQty;
+              const netAfterCN = m ? m.netAfterCN : (parseFloat(inv.grandTotal) || 0);
+              const paidVal = m ? m.paidVal : 0;
+              const dueAmt = m ? m.dueAmt : 0;
+              const excessPaid = m ? m.excessPaid : 0;
+              const effectiveStatus = m ? m.effectiveStatus : inv.paymentStatus;
+
               return (
                 <tr key={inv.invoiceNo}>
                   {/* Invoice / Credit Note / Purchase Note tag */}
@@ -510,6 +914,11 @@ export default function InvoiceList({ invoices = [], onSelectInvoice, onEditInvo
                       {isPN && (
                         <span className="badge" style={{ fontSize: '0.65rem', backgroundColor: 'rgba(139,92,246,0.15)', color: '#a855f7', marginTop: '2px', padding: '1px 6px' }}>
                           PURCHASE NOTE
+                        </span>
+                      )}
+                      {linkedCNs.length > 0 && (
+                        <span className="badge" style={{ fontSize: '0.65rem', backgroundColor: 'rgba(239,68,68,0.15)', color: '#f87171', marginTop: '2px', padding: '1px 6px' }}>
+                          CN ADJUSTED ({linkedCNs.length})
                         </span>
                       )}
                       {inv.isManualEntry && (
@@ -540,43 +949,131 @@ export default function InvoiceList({ invoices = [], onSelectInvoice, onEditInvo
                       </div>
                     ) : isPN ? (
                       <span className="text-muted" style={{ fontSize: '0.8rem', color: '#a855f7' }}>Inward Purchase Note</span>
+                    ) : linkedCNs.length > 0 ? (
+                      <div className="d-flex flex-column gap-1" style={{ fontSize: '0.78rem' }}>
+                        <span className="text-muted" style={{ fontSize: '0.76rem' }}>
+                          {inv.isManualEntry ? 'Manual Old Entry' : 'Tax Invoice'}
+                        </span>
+                        {linkedCNs.map(cn => (
+                          <button
+                            key={cn.invoiceNo}
+                            type="button"
+                            onClick={() => onSelectInvoice && onSelectInvoice(cn)}
+                            title="Click to View / Print linked Credit Note"
+                            style={{
+                              background: 'rgba(239,68,68,0.12)',
+                              border: '1px solid rgba(239,68,68,0.35)',
+                              color: '#f87171',
+                              borderRadius: '6px',
+                              padding: '3px 7px',
+                              fontSize: '0.74rem',
+                              fontWeight: '600',
+                              cursor: 'pointer',
+                              textAlign: 'left',
+                              width: 'fit-content'
+                            }}
+                          >
+                            <div>↩ CN: {cn.invoiceNo} {cn.date ? `(${formatDisplayDate(cn.date)})` : ''}</div>
+                            <div style={{ fontSize: '0.7rem', opacity: 0.9 }}>-{formatCurrency(cn.grandTotal)} | -{getInvoiceSareeQty(cn)} Pcs</div>
+                          </button>
+                        ))}
+                      </div>
                     ) : (
                       <span className="text-muted" style={{ fontSize: '0.8rem' }}>{inv.isManualEntry ? 'Manual Old Entry' : 'Tax / Retail Invoice'}</span>
                     )}
                   </td>
 
+                  {/* Sarees / Quantity */}
+                  <td className="text-center">
+                    <div className="d-flex flex-column align-center">
+                      <span className="badge" style={{ backgroundColor: isCN ? 'rgba(239,68,68,0.15)' : 'rgba(217, 119, 6, 0.15)', color: isCN ? '#ef4444' : 'var(--accent-gold)', fontWeight: '700', padding: '3px 8px', borderRadius: '8px' }}>
+                        {isCN ? '-' : ''}{linkedCNs.length > 0 ? netQty : sareeQty} Pcs
+                      </span>
+                      {linkedCNs.length > 0 && (
+                        <span style={{ fontSize: '0.7rem', color: '#f87171', marginTop: '2px', whiteSpace: 'nowrap' }}>
+                          {sareeQty} - {cnQty} CN
+                        </span>
+                      )}
+                    </div>
+                  </td>
+
                   {/* Amount */}
                   <td className="text-right">
                     <div className="d-flex flex-column align-end">
-                      <strong style={{ fontSize: '0.95rem', color: isCN ? '#ef4444' : 'inherit' }}>{formatCurrency(inv.grandTotal)}</strong>
+                      <strong style={{ fontSize: '0.95rem', color: isCN ? '#ef4444' : 'inherit' }}>
+                        {formatCurrency(inv.grandTotal)}
+                      </strong>
+                      {cnTotal > 0 && (
+                        <>
+                          <span style={{ fontSize: '0.74rem', color: '#f87171', fontWeight: '600', whiteSpace: 'nowrap' }}>
+                            CN Credit: -{formatCurrency(cnTotal)}
+                          </span>
+                          <span style={{ fontSize: '0.78rem', color: 'var(--accent-gold)', fontWeight: '700', whiteSpace: 'nowrap' }}>
+                            Net Bill: {formatCurrency(netAfterCN)}
+                          </span>
+                        </>
+                      )}
                       {(parseFloat(inv.advanceAdjusted) || 0) > 0 && (
                         <span style={{ fontSize: '0.72rem', color: '#8b5cf6', fontWeight: '600', whiteSpace: 'nowrap' }}>
                           Advance: -{formatCurrency(inv.advanceAdjusted)}
                         </span>
                       )}
-                      {(() => {
-                        const netPayable = Math.max(0, inv.grandTotal - (parseFloat(inv.advanceAdjusted) || 0));
-                        const paidVal = (inv.paidAmount !== undefined && inv.paidAmount !== null && inv.paidAmount !== '') ? parseFloat(inv.paidAmount) : (inv.paymentStatus === 'Unpaid' ? 0 : netPayable);
-                        const excessPaid = Math.max(0, paidVal - netPayable);
-                        const dueAmt = inv.dueAmount !== undefined ? inv.dueAmount : (inv.paymentStatus === 'Unpaid' ? netPayable : 0);
-
-                        return (
-                          <>
-                            {(dueAmt > 0 || inv.paymentStatus !== 'Paid') && (
-                              <div className="d-flex flex-column align-end" style={{ fontSize: '0.75rem', marginTop: '2px' }}>
-                                <span style={{ color: 'var(--accent-emerald, #10b981)', whiteSpace: 'nowrap' }}>Paid: {formatCurrency(paidVal)}</span>
-                                <span style={{ color: '#dc2626', fontWeight: 'bold', whiteSpace: 'nowrap' }}>Due: {formatCurrency(dueAmt)}</span>
-                              </div>
-                            )}
-                            {excessPaid > 0 && (
-                              <div className="d-flex flex-column align-end" style={{ fontSize: '0.75rem', marginTop: '2px' }}>
-                                <span style={{ color: 'var(--accent-emerald, #10b981)', whiteSpace: 'nowrap' }}>Paid: {formatCurrency(paidVal)}</span>
-                                <span style={{ color: '#059669', fontWeight: 'bold', whiteSpace: 'nowrap' }}>✨ Excess: {formatCurrency(excessPaid)}</span>
-                              </div>
-                            )}
-                          </>
-                        );
-                      })()}
+                      {(dueAmt > 0 || effectiveStatus !== 'Paid') && !isCN && (
+                        <div className="d-flex flex-column align-end" style={{ fontSize: '0.75rem', marginTop: '2px' }}>
+                          <span style={{ color: 'var(--accent-emerald, #10b981)', whiteSpace: 'nowrap' }}>Paid: {formatCurrency(paidVal)}</span>
+                          <span style={{ color: '#dc2626', fontWeight: 'bold', whiteSpace: 'nowrap' }}>Due: {formatCurrency(dueAmt)}</span>
+                        </div>
+                      )}
+                      {!isCN && Array.isArray(inv.settlements) && inv.settlements.length > 0 && (
+                        <div className="d-flex flex-column align-end" style={{ fontSize: '0.7rem', marginTop: '3px', gap: '2px' }}>
+                          {inv.settlements.map((stl, idx) => (
+                            <button
+                              key={stl.id || idx}
+                              type="button"
+                              onClick={() => openSettleModal(inv)}
+                              title="Click to edit settlement date or amount"
+                              style={{
+                                background: 'rgba(16, 185, 129, 0.12)',
+                                border: '1px solid rgba(16, 185, 129, 0.3)',
+                                color: '#10b981',
+                                borderRadius: '4px',
+                                padding: '1px 5px',
+                                fontSize: '0.69rem',
+                                cursor: 'pointer',
+                                whiteSpace: 'nowrap'
+                              }}
+                            >
+                              📅 {formatDisplayDate(stl.date)}: {formatCurrency(stl.amount)} ({stl.mode || 'Cash'})
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {!isCN && (!inv.settlements || inv.settlements.length === 0) && inv.lastSettlementDate && paidVal > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => openSettleModal(inv)}
+                          title="Click to edit settlement date"
+                          style={{
+                            background: 'rgba(16, 185, 129, 0.12)',
+                            border: '1px solid rgba(16, 185, 129, 0.3)',
+                            color: '#10b981',
+                            borderRadius: '4px',
+                            padding: '1px 5px',
+                            fontSize: '0.69rem',
+                            cursor: 'pointer',
+                            marginTop: '3px',
+                            whiteSpace: 'nowrap'
+                          }}
+                        >
+                          📅 Settled: {formatDisplayDate(inv.lastSettlementDate)}
+                        </button>
+                      )}
+                      {excessPaid > 0 && !isCN && (
+                        <div className="d-flex flex-column align-end" style={{ fontSize: '0.75rem', marginTop: '2px' }}>
+                          <span style={{ color: 'var(--accent-emerald, #10b981)', whiteSpace: 'nowrap' }}>Paid: {formatCurrency(paidVal)}</span>
+                          <span style={{ color: '#059669', fontWeight: 'bold', whiteSpace: 'nowrap' }}>✨ Excess: {formatCurrency(excessPaid)}</span>
+                        </div>
+                      )}
                     </div>
                   </td>
 
@@ -587,24 +1084,35 @@ export default function InvoiceList({ invoices = [], onSelectInvoice, onEditInvo
 
                   {/* Payment status */}
                   <td>
-                    <span className={`badge ${inv.paymentStatus === 'Paid' ? 'badge-emerald' : 'badge-rose'}`}>
-                      {inv.paymentStatus === 'Paid' ? (isCN ? 'Credited' : 'Paid') : (inv.paymentStatus === 'Partial' ? 'Partial' : 'Unpaid')}
+                    <span className={`badge ${effectiveStatus === 'Paid' ? 'badge-emerald' : 'badge-rose'}`}>
+                      {effectiveStatus === 'Paid'
+                        ? (isCN ? 'Credited' : (cnTotal > 0 && paidVal === 0 ? 'Settled (CN)' : 'Paid'))
+                        : (effectiveStatus === 'Partial' ? 'Partial' : 'Unpaid')}
                     </span>
                   </td>
 
                 {/* Control bindings */}
                 <td className="text-right no-print">
                   <div className="d-flex gap-2 justify-end">
-                    {(inv.dueAmount > 0 || inv.paymentStatus !== 'Paid') && (
+                    {(dueAmt > 0 || effectiveStatus !== 'Paid') && !isCN ? (
                       <button
                         className="btn btn-emerald btn-sm"
-                        onClick={() => handleSettleUdhar(inv)}
-                        title="Record customer balance payment settlement"
+                        onClick={() => openSettleModal(inv)}
+                        title="Record customer balance payment settlement & date"
                         style={{ backgroundColor: '#10b981', color: '#fff', fontWeight: '600' }}
                       >
                         ₹ Settle Balance
                       </button>
-                    )}
+                    ) : (!isCN && (paidVal > 0 || (inv.settlements && inv.settlements.length > 0)) && (
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => openSettleModal(inv)}
+                        title="View or edit settlement date(s)"
+                        style={{ fontWeight: '600', color: '#10b981', borderColor: 'rgba(16, 185, 129, 0.4)' }}
+                      >
+                        📅 Edit Date
+                      </button>
+                    ))}
                     {onViewInLedger && (
                       <button
                         className="btn btn-emerald btn-sm"

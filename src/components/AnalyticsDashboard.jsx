@@ -1,27 +1,39 @@
 import React, { useMemo } from 'react';
 import { DollarSign, FileText, ShoppingCart, Percent, AlertCircle } from 'lucide-react';
-import { formatCurrency } from '../utils';
+import { formatCurrency, isCreditNoteDoc, matchCreditNoteToInvoice } from '../utils';
 
 export default function AnalyticsDashboard({ invoices = [], inventory = [] }) {
   // 1. Calculate general financial metrics
   const stats = useMemo(() => {
-    const totalRevenue = invoices.reduce((sum, inv) => sum + (parseFloat(inv.grandTotal) || 0), 0);
-    const invoiceCount = invoices.length;
+    const creditNotes = invoices.filter(inv => isCreditNoteDoc(inv));
+    const salesInvoices = invoices.filter(inv => !isCreditNoteDoc(inv));
+
+    const totalRevenue = invoices.reduce((sum, inv) => {
+      const mult = isCreditNoteDoc(inv) ? -1 : 1;
+      return sum + (mult * (parseFloat(inv.grandTotal) || 0));
+    }, 0);
+    const invoiceCount = salesInvoices.length > 0 ? salesInvoices.length : invoices.length;
     const avgOrderValue = invoiceCount > 0 ? totalRevenue / invoiceCount : 0;
     
-    // Total Udhar / Pending due
-    const totalDueUdhar = invoices.reduce((sum, inv) => {
+    // Total Udhar / Pending due (net of linked Credit Notes)
+    const totalDueUdhar = salesInvoices.reduce((sum, inv) => {
       const grandTotal = parseFloat(inv.grandTotal) || 0;
-      const paid = inv.paidAmount !== undefined && inv.paidAmount !== null ? parseFloat(inv.paidAmount) : (inv.paymentStatus === 'Unpaid' ? 0 : grandTotal);
-      const due = inv.dueAmount !== undefined && inv.dueAmount !== null ? parseFloat(inv.dueAmount) : Math.max(0, grandTotal - paid);
+      const advanceAdjusted = parseFloat(inv.advanceAdjusted) || 0;
+      const cnTotal = creditNotes
+        .filter(cn => matchCreditNoteToInvoice(cn, inv))
+        .reduce((s, cn) => s + (parseFloat(cn.grandTotal) || 0), 0);
+      const netPayable = Math.max(0, grandTotal - advanceAdjusted - cnTotal);
+      const paid = inv.paidAmount !== undefined && inv.paidAmount !== null ? parseFloat(inv.paidAmount) : (inv.paymentStatus === 'Unpaid' ? 0 : Math.max(0, grandTotal - advanceAdjusted));
+      const due = Math.max(0, netPayable - paid);
       return sum + due;
     }, 0);
 
     // Tax calculation
     const totalTaxes = invoices.reduce((sum, inv) => {
+      const mult = isCreditNoteDoc(inv) ? -1 : 1;
       const items = inv.items || [];
       const itemTax = items.reduce((s, item) => s + (parseFloat(item.tax) || 0), 0);
-      return sum + itemTax;
+      return sum + (mult * itemTax);
     }, 0);
 
     return {
@@ -37,6 +49,7 @@ export default function AnalyticsDashboard({ invoices = [], inventory = [] }) {
   const paymentBreakdown = useMemo(() => {
     const breakdown = { UPI: 0, Cash: 0, Card: 0, 'Net Banking': 0, Credit: 0 };
     invoices.forEach(inv => {
+      if (isCreditNoteDoc(inv)) return;
       const mode = inv.paymentMode || 'Cash';
       const amt = parseFloat(inv.grandTotal) || 0;
       if (breakdown[mode] !== undefined) {
@@ -64,10 +77,11 @@ export default function AnalyticsDashboard({ invoices = [], inventory = [] }) {
       grouped[dateStr] = 0;
     }
 
-    // Populate actual revenues
+    // Populate actual revenues (net of CN)
     invoices.forEach(inv => {
       if (grouped[inv.date] !== undefined) {
-        grouped[inv.date] += parseFloat(inv.grandTotal) || 0;
+        const mult = isCreditNoteDoc(inv) ? -1 : 1;
+        grouped[inv.date] += mult * (parseFloat(inv.grandTotal) || 0);
       }
     });
 

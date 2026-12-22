@@ -33,6 +33,10 @@ const db = new sqlite3.Database(DB_PATH, (err) => {
 
 function initTables() {
   db.serialize(() => {
+    // Enable Write-Ahead Logging (WAL) for bulletproof SQLite crash-safety & durability
+    db.run(`PRAGMA journal_mode = WAL;`);
+    db.run(`PRAGMA synchronous = NORMAL;`);
+
     // Invoices table
     db.run(`
       CREATE TABLE IF NOT EXISTS invoices (
@@ -107,6 +111,39 @@ function initTables() {
       )
     `);
 
+    // Dedicated Reoti Karigar Hisab Tables (isolated from Billing/Ledger tables)
+    db.run(`
+      CREATE TABLE IF NOT EXISTS karigar_profiles (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        phone TEXT,
+        address TEXT,
+        data_json TEXT NOT NULL,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
+    db.run(`
+      CREATE TABLE IF NOT EXISTS karigar_entries (
+        id TEXT PRIMARY KEY,
+        karigar_id TEXT NOT NULL,
+        entry_type TEXT NOT NULL,
+        date TEXT,
+        amount REAL DEFAULT 0,
+        data_json TEXT NOT NULL,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
+    db.run(`
+      CREATE TABLE IF NOT EXISTS deleted_karigar_archive (
+        id TEXT PRIMARY KEY,
+        record_type TEXT NOT NULL,
+        deleted_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        data_json TEXT NOT NULL
+      )
+    `);
+
     // Update Ambekar settings shopName & Bank details in DB if stored as old values
     db.all(`SELECT store_mode, data_json FROM settings WHERE store_mode = 'ambekar'`, (err, rows) => {
       if (!err && rows && rows.length > 0) {
@@ -137,11 +174,11 @@ function initTables() {
         try {
           const parsed = JSON.parse(rows[0].data_json);
           let updated = false;
-          if (parsed.accountHolderName !== 'Reoti Handloom' || parsed.bankName !== 'HDFC' || parsed.bankAccountNo !== '99954444444445' || parsed.bankIFSC !== 'HDFC0002089' || parsed.bankBranch !== 'Maheshwar Branch') {
+          if (parsed.accountHolderName !== 'Reoti Handloom' || parsed.bankName !== 'HDFC' || parsed.bankAccountNo !== '99954444444445' || parsed.bankIFSC !== 'HDFC0002116' || parsed.bankBranch !== 'Maheshwar Branch') {
             parsed.accountHolderName = 'Reoti Handloom';
             parsed.bankName = 'HDFC';
             parsed.bankAccountNo = '99954444444445';
-            parsed.bankIFSC = 'HDFC0002089';
+            parsed.bankIFSC = 'HDFC0002116';
             parsed.bankBranch = 'Maheshwar Branch';
             updated = true;
           }
@@ -149,6 +186,24 @@ function initTables() {
             db.run(`UPDATE settings SET data_json = ? WHERE store_mode = 'reoti'`, [JSON.stringify(parsed)]);
           }
         } catch (e) {}
+      } else if (!err && (!rows || rows.length === 0)) {
+        const reotiSettings = {
+          shopName: 'Reoti Handloom',
+          shopAddress: '73, LaxmiBai Marg, Maheshwar , Madhya Pradesh  - 451224',
+          shopPhone: '+91 9617444445',
+          shopEmail: 'reotihandloom@hotmail.com',
+          shopWebsite: 'https://reotihandloom.com/',
+          shopGSTIN: '23BDFPA9843J1ZJ',
+          bankName: 'HDFC',
+          bankAccountNo: '99954444444445',
+          bankIFSC: 'HDFC0002116',
+          bankBranch: 'Maheshwar Branch',
+          accountHolderName: 'Reoti Handloom',
+          invoicePrefix: 'RH-2026-',
+          startingInvoiceNo: 293,
+          termsConditions: '1. Goods once sold cannot be taken back.\n2. Interest @ 18% will be charged if bill is not settled within 15 days.\n3. All disputes are subject to Maheshwar jurisdiction.'
+        };
+        db.run(`INSERT OR IGNORE INTO settings (store_mode, data_json) VALUES ('reoti', ?)`, [JSON.stringify(reotiSettings)]);
       }
     });
 
@@ -157,11 +212,11 @@ function initTables() {
         try {
           const parsed = JSON.parse(rows[0].data_json);
           let updated = false;
-          if (parsed.accountHolderName !== 'Reoti Handloom' || parsed.bankName !== 'HDFC' || parsed.bankAccountNo !== '99954444444445' || parsed.bankIFSC !== 'HDFC0002089' || parsed.bankBranch !== 'Maheshwar Branch') {
+          if (parsed.accountHolderName !== 'Reoti Handloom' || parsed.bankName !== 'HDFC' || parsed.bankAccountNo !== '99954444444445' || parsed.bankIFSC !== 'HDFC0002116' || parsed.bankBranch !== 'Maheshwar Branch') {
             parsed.accountHolderName = 'Reoti Handloom';
             parsed.bankName = 'HDFC';
             parsed.bankAccountNo = '99954444444445';
-            parsed.bankIFSC = 'HDFC0002089';
+            parsed.bankIFSC = 'HDFC0002116';
             parsed.bankBranch = 'Maheshwar Branch';
             updated = true;
           }
@@ -179,7 +234,7 @@ function initTables() {
               cnSettings.accountHolderName = 'Reoti Handloom';
               cnSettings.bankName = 'HDFC';
               cnSettings.bankAccountNo = '99954444444445';
-              cnSettings.bankIFSC = 'HDFC0002089';
+              cnSettings.bankIFSC = 'HDFC0002116';
               cnSettings.bankBranch = 'Maheshwar Branch';
               db.run(`INSERT OR IGNORE INTO settings (store_mode, data_json) VALUES ('reoti_cn', ?)`, [JSON.stringify(cnSettings)]);
             } catch (e) {}
@@ -213,6 +268,121 @@ function initTables() {
               db.run(`INSERT OR IGNORE INTO settings (store_mode, data_json) VALUES ('ambekar_pn', ?)`, [JSON.stringify(pnSettings)]);
             } catch (e) {}
           }
+        });
+      }
+    });
+
+    db.all(`SELECT store_mode, data_json FROM settings WHERE store_mode = 'ambekar_retail'`, (err, rows) => {
+      if (!err && rows && rows.length > 0) {
+        try {
+          const parsed = JSON.parse(rows[0].data_json);
+          let updated = false;
+          if (parsed.shopName !== 'Ambekar Handloom House') {
+            parsed.shopName = 'Ambekar Handloom House';
+            updated = true;
+          }
+          if (parsed.startingInvoiceNo === undefined || parsed.startingInvoiceNo === null || parsed.startingInvoiceNo === 73 || parsed.startingInvoiceNo === 293) {
+            parsed.startingInvoiceNo = 1;
+            updated = true;
+          }
+          if (updated) {
+            db.run(`UPDATE settings SET data_json = ? WHERE store_mode = 'ambekar_retail'`, [JSON.stringify(parsed)]);
+          }
+        } catch (e) {}
+      } else if (!err && (!rows || rows.length === 0)) {
+        db.all(`SELECT data_json FROM settings WHERE store_mode = 'ambekar'`, (err2, ambekarRows) => {
+          try {
+            let retailSettings;
+            if (!err2 && ambekarRows && ambekarRows.length > 0) {
+              retailSettings = JSON.parse(ambekarRows[0].data_json);
+            } else {
+              retailSettings = {
+                shopName: 'Ambekar Handloom House',
+                shopAddress: '73, LaxmiBai Marg, Maheshwar , Madhya Pradesh  - 451224',
+                shopPhone: '+91 9617444445',
+                shopEmail: 'reotihandloom@hotmail.com',
+                shopWebsite: 'https://reotihandloom.com/',
+                shopGSTIN: '',
+                bankName: 'HDFC Bank',
+                bankAccountNo: '50100394215668',
+                bankIFSC: 'HDFC0002116',
+                bankBranch: 'Maheshwar',
+                accountHolderName: 'Shivam Ambekar',
+                termsConditions: '1. Goods once sold cannot be taken back.\n2. All disputes are subject to Maheshwar jurisdiction.'
+              };
+            }
+            retailSettings.invoicePrefix = 'AH-2026-';
+            retailSettings.startingInvoiceNo = 1;
+            retailSettings.shopName = 'Ambekar Handloom House';
+            retailSettings.shopGSTIN = '';
+            db.run(`INSERT OR IGNORE INTO settings (store_mode, data_json) VALUES ('ambekar_retail', ?)`, [JSON.stringify(retailSettings)]);
+          } catch (e) {}
+        });
+      }
+    });
+
+    db.all(`SELECT store_mode, data_json FROM settings WHERE store_mode = 'reoti_retail'`, (err, rows) => {
+      if (!err && rows && rows.length > 0) {
+        try {
+          const parsed = JSON.parse(rows[0].data_json);
+          let updated = false;
+          if (parsed.shopName !== 'Reoti Handloom') {
+            parsed.shopName = 'Reoti Handloom';
+            updated = true;
+          }
+          if (parsed.shopGSTIN !== '') {
+            parsed.shopGSTIN = '';
+            updated = true;
+          }
+          if (parsed.startingInvoiceNo === undefined || parsed.startingInvoiceNo === null || parsed.startingInvoiceNo === 293) {
+            parsed.startingInvoiceNo = 1;
+            updated = true;
+          }
+          if (parsed.accountHolderName !== 'Reoti Handloom' || parsed.bankName !== 'HDFC' || parsed.bankAccountNo !== '99954444444445' || parsed.bankIFSC !== 'HDFC0002116' || parsed.bankBranch !== 'Maheshwar Branch') {
+            parsed.accountHolderName = 'Reoti Handloom';
+            parsed.bankName = 'HDFC';
+            parsed.bankAccountNo = '99954444444445';
+            parsed.bankIFSC = 'HDFC0002116';
+            parsed.bankBranch = 'Maheshwar Branch';
+            updated = true;
+          }
+          if (updated) {
+            db.run(`UPDATE settings SET data_json = ? WHERE store_mode = 'reoti_retail'`, [JSON.stringify(parsed)]);
+          }
+        } catch (e) {}
+      } else if (!err && (!rows || rows.length === 0)) {
+        db.all(`SELECT data_json FROM settings WHERE store_mode = 'reoti'`, (err2, reotiRows) => {
+          try {
+            let retailSettings;
+            if (!err2 && reotiRows && reotiRows.length > 0) {
+              retailSettings = JSON.parse(reotiRows[0].data_json);
+            } else {
+              retailSettings = {
+                shopName: 'Reoti Handloom',
+                shopAddress: '73, LaxmiBai Marg, Maheshwar , Madhya Pradesh  - 451224',
+                shopPhone: '+91 9617444445',
+                shopEmail: 'reotihandloom@hotmail.com',
+                shopWebsite: 'https://reotihandloom.com/',
+                shopGSTIN: '',
+                bankName: 'HDFC',
+                bankAccountNo: '99954444444445',
+                bankIFSC: 'HDFC0002116',
+                bankBranch: 'Maheshwar Branch',
+                accountHolderName: 'Reoti Handloom',
+                termsConditions: '1. Goods once sold cannot be taken back.\n2. Interest @ 18% will be charged if bill is not settled within 15 days.\n3. All disputes are subject to Maheshwar jurisdiction.'
+              };
+            }
+            retailSettings.invoicePrefix = 'RH-2026-';
+            retailSettings.startingInvoiceNo = 1;
+            retailSettings.shopName = 'Reoti Handloom';
+            retailSettings.shopGSTIN = '';
+            retailSettings.accountHolderName = 'Reoti Handloom';
+            retailSettings.bankName = 'HDFC';
+            retailSettings.bankAccountNo = '99954444444445';
+            retailSettings.bankIFSC = 'HDFC0002116';
+            retailSettings.bankBranch = 'Maheshwar Branch';
+            db.run(`INSERT OR IGNORE INTO settings (store_mode, data_json) VALUES ('reoti_retail', ?)`, [JSON.stringify(retailSettings)]);
+          } catch (e) {}
         });
       }
     });
@@ -296,7 +466,7 @@ function initTables() {
       remarks: '',
       isInterState: true,
       isEditing: false,
-      bankDetails: 'HDFC, A/C: 99954444444445, IFSC: HDFC0002089',
+      bankDetails: 'HDFC, A/C: 99954444444445, IFSC: HDFC0002116',
       subtotal: 170150,
       totalDiscount: 0,
       taxableValue: 170150,
@@ -354,6 +524,9 @@ function initTables() {
     );
 
 
+    // Auto-migrate any existing invoices with old IFSC code to new IFSC code
+    db.run(`UPDATE invoices SET data_json = REPLACE(data_json, 'HDFC0002089', 'HDFC0002116') WHERE data_json LIKE '%HDFC0002089%'`);
+
     console.log('Database tables verified / initialized.');
     restoreFromBackupIfAny();
     triggerDatabaseBackup();
@@ -362,21 +535,36 @@ function initTables() {
 
 // Full Backup & Self-Healing Restoration Helpers
 function triggerDatabaseBackup() {
+  const backupsDir = path.join(__dirname, 'backups');
+  if (!fs.existsSync(backupsDir)) {
+    try { fs.mkdirSync(backupsDir, { recursive: true }); } catch (e) {}
+  }
+
   db.serialize(() => {
     db.all(`SELECT id, store_mode, invoice_no, date, customer_name, customer_phone, grand_total, data_json FROM invoices`, (err, invRows) => {
       if (err) return;
       db.all(`SELECT id, store_mode, party_name, date, vch_type, vch_no, debit, credit, data_json FROM ledger`, (err2, ledgRows) => {
         if (err2) return;
-        const backupData = {
-          timestamp: new Date().toISOString(),
-          invoices: invRows ? invRows.map(r => ({ ...JSON.parse(r.data_json), id: r.id, storeMode: r.store_mode })) : [],
-          ledger: ledgRows ? ledgRows.map(r => ({ ...JSON.parse(r.data_json), id: r.id, storeMode: r.store_mode })) : []
-        };
-        try {
-          fs.writeFileSync(BACKUP_PATH, JSON.stringify(backupData, null, 2), 'utf8');
-        } catch (e) {
-          console.error('Failed to write backup:', e);
-        }
+        db.all(`SELECT id, name, phone, address, data_json FROM karigar_profiles`, (err3, kProfRows) => {
+          db.all(`SELECT id, karigar_id, entry_type, date, amount, data_json FROM karigar_entries`, (err4, kEntRows) => {
+            const backupData = {
+              timestamp: new Date().toISOString(),
+              invoices: invRows ? invRows.map(r => ({ ...JSON.parse(r.data_json), id: r.id, storeMode: r.store_mode })) : [],
+              ledger: ledgRows ? ledgRows.map(r => ({ ...JSON.parse(r.data_json), id: r.id, storeMode: r.store_mode })) : [],
+              karigarProfiles: (!err3 && kProfRows) ? kProfRows.map(r => JSON.parse(r.data_json)) : [],
+              karigarEntries: (!err4 && kEntRows) ? kEntRows.map(r => JSON.parse(r.data_json)) : []
+            };
+            try {
+              fs.writeFileSync(BACKUP_PATH, JSON.stringify(backupData, null, 2), 'utf8');
+              // Daily snapshot for archival
+              const todayDate = new Date().toISOString().split('T')[0];
+              const dailyBackupPath = path.join(backupsDir, `backup_${todayDate}.json`);
+              fs.writeFileSync(dailyBackupPath, JSON.stringify(backupData, null, 2), 'utf8');
+            } catch (e) {
+              console.error('Failed to write backup:', e);
+            }
+          });
+        });
       });
     });
   });
@@ -418,6 +606,32 @@ function restoreFromBackupIfAny() {
       });
       stmtL.finalize();
     }
+    if (backupData && Array.isArray(backupData.karigarProfiles) && backupData.karigarProfiles.length > 0) {
+      const stmtKP = db.prepare(`
+        INSERT INTO karigar_profiles (id, name, phone, address, data_json, updated_at)
+        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json
+      `);
+      backupData.karigarProfiles.forEach(p => {
+        if (p && p.id) {
+          stmtKP.run([p.id, p.name || '', p.phone || '', p.address || '', JSON.stringify(p)]);
+        }
+      });
+      stmtKP.finalize();
+    }
+    if (backupData && Array.isArray(backupData.karigarEntries) && backupData.karigarEntries.length > 0) {
+      const stmtKE = db.prepare(`
+        INSERT INTO karigar_entries (id, karigar_id, entry_type, date, amount, data_json, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json
+      `);
+      backupData.karigarEntries.forEach(ent => {
+        if (ent && ent.id) {
+          stmtKE.run([ent.id, ent.karigarId || '', ent.entryType || 'purchase', ent.date || '', ent.amount || 0, JSON.stringify(ent)]);
+        }
+      });
+      stmtKE.finalize();
+    }
   } catch (e) {
     console.error('Backup restore error:', e);
   }
@@ -450,22 +664,39 @@ app.get('/api/data', (req, res) => {
         return res.status(500).json({ error: err.message });
       }
 
-      const invenMode = (mode === 'ambekar_pn') ? 'ambekar' : mode;
+      const invenMode = (mode === 'ambekar_pn' || mode === 'ambekar_retail') ? 'ambekar' : ((mode === 'reoti_cn' || mode === 'reoti_retail' || mode === 'reoti_gst') ? 'reoti' : mode);
       db.all(`SELECT data_json FROM inventory WHERE store_mode = ?`, [invenMode], (err, invenRows) => {
         if (err) {
           console.error('Fetch inventory error:', err);
           return res.status(500).json({ error: err.message });
         }
 
-        db.get(`SELECT data_json FROM settings WHERE store_mode = ?`, [mode], (err, setRow) => {
+        const settingsMode = (mode === 'reoti_gst') ? 'reoti' : mode;
+        db.get(`SELECT data_json FROM settings WHERE store_mode = ?`, [settingsMode], (err, setRow) => {
           if (err) {
             console.error('Fetch settings error:', err);
             return res.status(500).json({ error: err.message });
           }
 
           db.all(`SELECT data_json FROM ledger ORDER BY date ASC`, [], (err, ledgRows) => {
-            const allInvoices = allInvRows ? allInvRows.map(r => JSON.parse(r.data_json)) : [];
-            const invoices = allInvRows ? allInvRows.filter(r => r.store_mode === mode).map(r => JSON.parse(r.data_json)) : [];
+            const allInvoices = allInvRows ? allInvRows.map(r => {
+              const inv = JSON.parse(r.data_json);
+              inv.storeMode = r.store_mode;
+              return inv;
+            }) : [];
+            const invoices = allInvRows ? (
+              mode === 'reoti_gst'
+                ? allInvRows.filter(r => r.store_mode === 'reoti' || r.store_mode === 'reoti_cn').map(r => {
+                    const inv = JSON.parse(r.data_json);
+                    inv.storeMode = r.store_mode;
+                    return inv;
+                  })
+                : allInvRows.filter(r => r.store_mode === mode).map(r => {
+                    const inv = JSON.parse(r.data_json);
+                    inv.storeMode = r.store_mode;
+                    return inv;
+                  })
+            ) : [];
             const inventory = invenRows ? invenRows.map(r => JSON.parse(r.data_json)) : [];
             const settings = setRow ? JSON.parse(setRow.data_json) : null;
             const ledgerEntries = ledgRows ? ledgRows.map(r => JSON.parse(r.data_json)) : [];
@@ -740,6 +971,150 @@ app.post('/api/sync-all', (req, res) => {
     }
 
     res.json({ success: true, message: 'All data synced & saved to MySQL/SQLite database!' });
+  });
+});
+
+// 7. Download complete database backup (JSON or SQLite)
+app.get('/api/backup/download', (req, res) => {
+  const type = req.query.type || 'json';
+  const today = new Date().toISOString().split('T')[0];
+  if (type === 'sqlite') {
+    if (fs.existsSync(DB_PATH)) {
+      return res.download(DB_PATH, `reoti_bills_${today}.sqlite`);
+    }
+    return res.status(404).json({ error: 'SQLite database file not found' });
+  }
+  if (fs.existsSync(BACKUP_PATH)) {
+    return res.download(BACKUP_PATH, `bills_backup_${today}.json`);
+  }
+  res.status(404).json({ error: 'Backup JSON file not found' });
+});
+
+// 8. Reoti Karigar Hisab (Weaver Ledger) API Routes
+app.get('/api/karigar', (req, res) => {
+  db.serialize(() => {
+    db.all(`SELECT data_json FROM karigar_profiles ORDER BY name ASC`, [], (err, profRows) => {
+      if (err) return res.status(500).json({ error: err.message });
+      db.all(`SELECT data_json FROM karigar_entries ORDER BY date ASC, updated_at ASC`, [], (err2, entRows) => {
+        if (err2) return res.status(500).json({ error: err2.message });
+        const profiles = profRows ? profRows.map(r => JSON.parse(r.data_json)) : [];
+        const entries = entRows ? entRows.map(r => JSON.parse(r.data_json)) : [];
+        res.json({ profiles, entries });
+      });
+    });
+  });
+});
+
+app.post('/api/karigar/profile', (req, res) => {
+  const { profile } = req.body;
+  if (!profile || !profile.id || !profile.name) {
+    return res.status(400).json({ error: 'Invalid karigar profile payload' });
+  }
+  const now = new Date().toISOString();
+  db.run(
+    `INSERT INTO karigar_profiles (id, name, phone, address, data_json, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       name = excluded.name,
+       phone = excluded.phone,
+       address = excluded.address,
+       data_json = excluded.data_json,
+       updated_at = excluded.updated_at`,
+    [profile.id, profile.name, profile.phone || '', profile.address || '', JSON.stringify(profile), now],
+    function (err) {
+      if (err) return res.status(500).json({ error: err.message });
+      triggerDatabaseBackup();
+      res.json({ success: true, profile });
+    }
+  );
+});
+
+app.delete('/api/karigar/profile', (req, res) => {
+  const { id } = req.body;
+  if (!id) return res.status(400).json({ error: 'Missing profile id' });
+
+  db.serialize(() => {
+    db.get(`SELECT * FROM karigar_profiles WHERE id = ?`, [id], (err, row) => {
+      if (row) {
+        db.run(`INSERT OR REPLACE INTO deleted_karigar_archive (id, record_type, data_json) VALUES (?, 'profile', ?)`, [row.id, row.data_json]);
+      }
+    });
+    db.all(`SELECT * FROM karigar_entries WHERE karigar_id = ?`, [id], (err, rows) => {
+      if (rows && rows.length > 0) {
+        const stmt = db.prepare(`INSERT OR REPLACE INTO deleted_karigar_archive (id, record_type, data_json) VALUES (?, 'entry', ?)`);
+        rows.forEach(r => stmt.run([r.id, r.data_json]));
+        stmt.finalize();
+      }
+    });
+    db.run(`DELETE FROM karigar_entries WHERE karigar_id = ?`, [id]);
+    db.run(`DELETE FROM karigar_profiles WHERE id = ?`, [id], function (err) {
+      if (err) return res.status(500).json({ error: err.message });
+      triggerDatabaseBackup();
+      res.json({ success: true, deleted: this.changes });
+    });
+  });
+});
+
+app.post('/api/karigar/entry', (req, res) => {
+  const { entry } = req.body;
+  if (!entry || !entry.id || !entry.karigarId) {
+    return res.status(400).json({ error: 'Invalid karigar entry payload' });
+  }
+  const now = new Date().toISOString();
+  db.run(
+    `INSERT INTO karigar_entries (id, karigar_id, entry_type, date, amount, data_json, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       karigar_id = excluded.karigar_id,
+       entry_type = excluded.entry_type,
+       date = excluded.date,
+       amount = excluded.amount,
+       data_json = excluded.data_json,
+       updated_at = excluded.updated_at`,
+    [entry.id, entry.karigarId, entry.entryType || 'purchase', entry.date || '', parseFloat(entry.amount) || 0, JSON.stringify(entry), now],
+    function (err) {
+      if (err) return res.status(500).json({ error: err.message });
+      triggerDatabaseBackup();
+      res.json({ success: true, entry });
+    }
+  );
+});
+
+app.delete('/api/karigar/entry', (req, res) => {
+  const { id } = req.body;
+  if (!id) return res.status(400).json({ error: 'Missing entry id' });
+
+  db.get(`SELECT * FROM karigar_entries WHERE id = ?`, [id], (err, row) => {
+    if (row) {
+      db.run(`INSERT OR REPLACE INTO deleted_karigar_archive (id, record_type, data_json) VALUES (?, 'entry', ?)`, [row.id, row.data_json]);
+    }
+    db.run(`DELETE FROM karigar_entries WHERE id = ?`, [id], function (err2) {
+      if (err2) return res.status(500).json({ error: err2.message });
+      triggerDatabaseBackup();
+      res.json({ success: true, deleted: this.changes });
+    });
+  });
+});
+
+app.post('/api/karigar/sync', (req, res) => {
+  const { profiles = [], entries = [] } = req.body;
+  db.serialize(() => {
+    if (Array.isArray(profiles) && profiles.length > 0) {
+      const stmtP = db.prepare(`INSERT OR IGNORE INTO karigar_profiles (id, name, phone, address, data_json) VALUES (?, ?, ?, ?, ?)`);
+      profiles.forEach(p => {
+        if (p && p.id) stmtP.run([p.id, p.name || '', p.phone || '', p.address || '', JSON.stringify(p)]);
+      });
+      stmtP.finalize();
+    }
+    if (Array.isArray(entries) && entries.length > 0) {
+      const stmtE = db.prepare(`INSERT OR IGNORE INTO karigar_entries (id, karigar_id, entry_type, date, amount, data_json) VALUES (?, ?, ?, ?, ?, ?)`);
+      entries.forEach(e => {
+        if (e && e.id) stmtE.run([e.id, e.karigarId || '', e.entryType || 'purchase', e.date || '', parseFloat(e.amount) || 0, JSON.stringify(e)]);
+      });
+      stmtE.finalize();
+    }
+    triggerDatabaseBackup();
+    res.json({ success: true });
   });
 });
 

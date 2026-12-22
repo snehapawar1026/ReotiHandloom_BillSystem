@@ -1,5 +1,6 @@
-import React, { useState, useMemo } from 'react';
-import { Trash2, RotateCcw, Save, Printer, Search, PlusCircle, Edit, X } from 'lucide-react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
+import { createPortal } from 'react-dom';
+import { Trash2, RotateCcw, Save, Printer, Search, PlusCircle, Edit, X, Sparkles, Filter, Check, MapPin, Building, UserCheck, Plus, Phone, User, FileText, CheckCircle2 } from 'lucide-react';
 import { formatCurrency, calculateTotals } from '../utils';
 import { CATEGORIES } from '../constants';
 
@@ -16,6 +17,9 @@ export default function PosConsole({
   onUpdateCurrentInvoice,
   onSaveLedgerEntry,
   onDeleteLedgerEntry,
+  onUpdateSettings,
+  onDeleteProduct,
+  onUpdateProduct,
   hasGST = true
 }) {
   const [catalogSearch, setCatalogSearch] = useState('');
@@ -106,38 +110,159 @@ export default function PosConsole({
   const dueAmount = Math.max(0, netPayable - actualPaidAmount);
   const excessPaid = Math.max(0, actualPaidAmount - netPayable);
 
-  // Extract unique saved customer profiles from all invoices & ledger entries
+  // Helper to generate a unique key for each customer profile & address
+  // Ensures multiple addresses for the same party name are preserved and manageable
+  const getCustomerProfileKey = (name, address, phone) => {
+    const cleanName = (name || '').trim().toLowerCase();
+    const cleanAddr = (address || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const cleanPhone = (phone || '').trim().replace(/\s+/g, '');
+    if (cleanName && cleanAddr) {
+      return `${cleanName}:::${cleanAddr}`;
+    }
+    if (cleanName && cleanPhone) {
+      return `${cleanName}:::phone_${cleanPhone}`;
+    }
+    if (cleanName) {
+      return `${cleanName}:::no_address`;
+    }
+    return `phone:::${cleanPhone}`;
+  };
+
+  // Deleted Customer Profiles (keys of removed parties/addresses)
+  const [deletedCustomerProfiles, setDeletedCustomerProfiles] = useState(() => {
+    try {
+      const stored = localStorage.getItem('rh_deleted_customer_profiles');
+      const fromLocal = stored ? JSON.parse(stored) : [];
+      const fromSettings = Array.isArray(settings?.deletedCustomerProfiles) ? settings.deletedCustomerProfiles : [];
+      return new Set([...fromLocal, ...fromSettings].map(s => (s || '').trim().toLowerCase()));
+    } catch {
+      return new Set();
+    }
+  });
+
+  useEffect(() => {
+    if (Array.isArray(settings?.deletedCustomerProfiles)) {
+      setDeletedCustomerProfiles(prev => {
+        let changed = false;
+        const next = new Set(prev);
+        settings.deletedCustomerProfiles.forEach(key => {
+          const clean = (key || '').trim().toLowerCase();
+          if (clean && !next.has(clean)) {
+            next.add(clean);
+            changed = true;
+          }
+        });
+        return changed ? next : prev;
+      });
+    }
+  }, [settings?.deletedCustomerProfiles]);
+
+  // Custom / Edited Customer & Party profiles
+  const [customCustomerProfiles, setCustomCustomerProfiles] = useState(() => {
+    try {
+      const stored = localStorage.getItem('rh_custom_customer_profiles');
+      const fromLocal = stored ? JSON.parse(stored) : [];
+      const fromSettings = Array.isArray(settings?.customCustomerProfiles) ? settings.customCustomerProfiles : [];
+      const map = new Map();
+      [...fromLocal, ...fromSettings].forEach(p => {
+        if (p && (p.customerName || p.customerPhone)) {
+          const k = getCustomerProfileKey(p.customerName, p.customerAddress, p.customerPhone);
+          map.set(k, { ...p, key: k, id: p.id || `cust_${Date.now()}_${Math.random().toString(36).substr(2, 6)}` });
+        }
+      });
+      return Array.from(map.values());
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => {
+    if (Array.isArray(settings?.customCustomerProfiles)) {
+      setCustomCustomerProfiles(prev => {
+        const map = new Map();
+        prev.forEach(p => {
+          if (p?.customerName || p?.customerPhone) {
+            const k = getCustomerProfileKey(p.customerName, p.customerAddress, p.customerPhone);
+            map.set(k, p);
+          }
+        });
+        settings.customCustomerProfiles.forEach(p => {
+          if (p?.customerName || p?.customerPhone) {
+            const k = getCustomerProfileKey(p.customerName, p.customerAddress, p.customerPhone);
+            map.set(k, p);
+          }
+        });
+        return Array.from(map.values());
+      });
+    }
+  }, [settings?.customCustomerProfiles]);
+
+  // Extract unique saved customer profiles from custom entries, all invoices & ledger entries
+  // Supports multiple addresses for the same customer name ("same name ke address change wale")
   const savedCustomers = useMemo(() => {
     const customerMap = new Map();
 
-    const addCustomerProfile = (name, phone, email, address, gstin) => {
+    const addCustomerProfile = (name, phone, email, address, gstin, isCustom = false, id = null, branchTag = '') => {
       const cleanName = (name || '').trim();
       const cleanPhone = (phone || '').trim();
+      const cleanAddress = (address || '').trim();
+      const cleanEmail = (email || '').trim();
+      const cleanGSTIN = (gstin || '').trim();
+
       if (!cleanName && !cleanPhone) return;
 
-      const key = cleanName ? cleanName.toLowerCase() : cleanPhone;
-      if (!customerMap.has(key)) {
-        customerMap.set(key, {
+      const profileKey = getCustomerProfileKey(cleanName, cleanAddress, cleanPhone);
+
+      // Check if user permanently deleted this address / profile
+      if (deletedCustomerProfiles.has(profileKey.toLowerCase()) && !isCustom) {
+        return;
+      }
+
+      if (!customerMap.has(profileKey)) {
+        customerMap.set(profileKey, {
+          id: id || `cust_${Math.random().toString(36).substr(2, 8)}`,
+          key: profileKey,
           customerName: cleanName,
           customerPhone: cleanPhone,
-          customerEmail: (email || '').trim(),
-          customerAddress: (address || '').trim(),
-          customerGSTIN: (gstin || '').trim()
+          customerEmail: cleanEmail,
+          customerAddress: cleanAddress,
+          customerGSTIN: cleanGSTIN,
+          branchTag: branchTag || '',
+          isCustom
         });
       } else {
-        const existing = customerMap.get(key);
-        customerMap.set(key, {
+        const existing = customerMap.get(profileKey);
+        customerMap.set(profileKey, {
+          ...existing,
           customerName: existing.customerName || cleanName,
           customerPhone: existing.customerPhone || cleanPhone,
-          customerEmail: existing.customerEmail || (email || '').trim(),
-          customerAddress: existing.customerAddress || (address || '').trim(),
-          customerGSTIN: existing.customerGSTIN || (gstin || '').trim()
+          customerEmail: existing.customerEmail || cleanEmail,
+          customerAddress: existing.customerAddress || cleanAddress,
+          customerGSTIN: existing.customerGSTIN || cleanGSTIN,
+          branchTag: existing.branchTag || branchTag || '',
+          isCustom: existing.isCustom || isCustom
         });
       }
     };
 
+    // 1. Add explicitly created/edited custom customer profiles (Highest priority)
+    (customCustomerProfiles || []).forEach(p => {
+      addCustomerProfile(
+        p.customerName,
+        p.customerPhone,
+        p.customerEmail,
+        p.customerAddress,
+        p.customerGSTIN,
+        true,
+        p.id,
+        p.branchTag
+      );
+    });
+
+    // 2. Add from invoices in reverse order (newest invoices first)
     const sourceInvoices = (allInvoices && allInvoices.length > 0) ? allInvoices : invoices;
-    (sourceInvoices || []).forEach(inv => {
+    const invReversed = [...(sourceInvoices || [])].reverse();
+    invReversed.forEach(inv => {
       addCustomerProfile(
         inv.customerName,
         inv.customerPhone,
@@ -147,6 +272,7 @@ export default function PosConsole({
       );
     });
 
+    // 3. Add from ledger entries
     (ledgerEntries || []).forEach(ent => {
       addCustomerProfile(
         ent.partyName || ent.customerName,
@@ -158,7 +284,7 @@ export default function PosConsole({
     });
 
     return Array.from(customerMap.values());
-  }, [invoices, allInvoices, ledgerEntries]);
+  }, [invoices, allInvoices, ledgerEntries, customCustomerProfiles, deletedCustomerProfiles]);
 
   // Compute live ledger balance / available advance for current customer/supplier
   const partyBalanceInfo = useMemo(() => {
@@ -171,13 +297,20 @@ export default function PosConsole({
     let totalCredit = 0;
     const entries = [];
 
-    // Filter relevant invoices (excluding current invoice if editing)
-    const sourceInvoices = (allInvoices && allInvoices.length > 0) ? allInvoices : invoices;
-    (sourceInvoices || []).forEach(inv => {
+    // Filter relevant invoices for current store family (excluding current invoice if editing)
+    const rawSource = (allInvoices && allInvoices.length > 0) ? allInvoices : invoices;
+    const sourceInvoices = (rawSource || []).filter(inv => {
+      const m = inv.storeMode || systemMode;
+      if (systemMode === 'reoti' || systemMode === 'reoti_cn') {
+        return m === 'reoti' || m === 'reoti_cn' || (inv.invoiceNo && (inv.invoiceNo.startsWith('RH-') || inv.invoiceNo.startsWith('RH-CN-')));
+      }
+      return m === systemMode;
+    });
+    sourceInvoices.forEach(inv => {
       if (inv.invoiceNo === invoiceNo) return; // exclude current invoice being edited
       if (inv.customerName && inv.customerName.trim().toLowerCase() === partyNorm) {
-        const isCN = inv.isCreditNote || (inv.invoiceNo && inv.invoiceNo.includes('CN')) || systemMode === 'reoti_cn';
-        const isPN = inv.isPurchaseNote || (inv.invoiceNo && inv.invoiceNo.includes('PN')) || systemMode === 'ambekar_pn';
+        const isCN = inv.isCreditNote || inv.storeMode === 'reoti_cn' || (inv.invoiceNo && inv.invoiceNo.includes('CN'));
+        const isPN = inv.isPurchaseNote || inv.storeMode === 'ambekar_pn' || (inv.invoiceNo && inv.invoiceNo.includes('PN'));
         
         const total = parseFloat(inv.grandTotal) || 0;
         const paidVal = inv.paidAmount !== undefined && inv.paidAmount !== null ? parseFloat(inv.paidAmount) : (inv.paymentStatus === 'Unpaid' ? 0 : total);
@@ -187,7 +320,8 @@ export default function PosConsole({
           totalCredit += total;
           totalDebit += paidVal;
         } else if (isCN) {
-          totalDebit += total;
+          // Credit Note reduces customer receivable (Credit to customer)
+          totalCredit += total;
         } else {
           // Sales: Goods sold = Debit to customer, Payments received = Credit to customer
           totalDebit += total;
@@ -263,14 +397,18 @@ export default function PosConsole({
       [field]: value
     };
 
-    // Auto-fill existing customer details if Customer Name matches a saved record
+    // Auto-fill existing customer details if Customer Name matches a saved record with a single address
     if (field === 'customerName') {
       const valTrim = value.trim().toLowerCase();
       if (valTrim.length >= 2) {
-        const match = savedCustomers.find(
+        const exactMatches = savedCustomers.filter(
           c => c.customerName && c.customerName.trim().toLowerCase() === valTrim
         );
-        if (match) {
+        // Only auto-fill address if there is exactly one profile for this name.
+        // If there are multiple addresses for this same name ("same name ke address change wale"),
+        // we do NOT auto-overwrite so the user can choose from the interactive dropdown.
+        if (exactMatches.length === 1) {
+          const match = exactMatches[0];
           updatedInvoice = {
             ...updatedInvoice,
             customerPhone: match.customerPhone || updatedInvoice.customerPhone,
@@ -447,9 +585,417 @@ export default function PosConsole({
     }
   };
 
-  // Extract all unique item suggestions from inventory & past invoices
-  const itemSuggestions = useMemo(() => {
+  // Set of deleted item suggestion names (in lower-case for case-insensitive matching)
+  const [deletedItemSuggestions, setDeletedItemSuggestions] = useState(() => {
+    try {
+      const stored = localStorage.getItem('rh_deleted_item_suggestions');
+      const fromLocal = stored ? JSON.parse(stored) : [];
+      const fromSettings = Array.isArray(settings?.deletedItemSuggestions) ? settings.deletedItemSuggestions : [];
+      const combined = new Set([
+        ...fromLocal.map(s => String(s).trim().toLowerCase()),
+        ...fromSettings.map(s => String(s).trim().toLowerCase())
+      ]);
+      return combined;
+    } catch {
+      return new Set();
+    }
+  });
+
+  // Keep state in sync if settings changes from backend
+  useEffect(() => {
+    if (Array.isArray(settings?.deletedItemSuggestions)) {
+      setDeletedItemSuggestions(prev => {
+        let changed = false;
+        const next = new Set(prev);
+        settings.deletedItemSuggestions.forEach(s => {
+          const lower = String(s).trim().toLowerCase();
+          if (lower && !next.has(lower)) {
+            next.add(lower);
+            changed = true;
+          }
+        });
+        return changed ? next : prev;
+      });
+    }
+  }, [settings?.deletedItemSuggestions]);
+
+  // Manage Names Modal state
+  const [isManageNamesModalOpen, setIsManageNamesModalOpen] = useState(false);
+  const [manageNamesSearch, setManageNamesSearch] = useState('');
+  const [manageNamesTab, setManageNamesTab] = useState('active'); // 'active' | 'deleted'
+
+  // Editing Suggestion Modal state
+  const [editingSuggestion, setEditingSuggestion] = useState(null); // null or { originalName, name, rate, meter, hsn, unit }
+
+  // Custom / Edited item suggestions list
+  const [customItemSuggestions, setCustomItemSuggestions] = useState(() => {
+    try {
+      const stored = localStorage.getItem('rh_custom_item_suggestions');
+      const fromLocal = stored ? JSON.parse(stored) : [];
+      const fromSettings = Array.isArray(settings?.customItemSuggestions) ? settings.customItemSuggestions : [];
+      const map = new Map();
+      [...fromLocal, ...fromSettings].forEach(item => {
+        if (item && item.name && item.name.trim()) {
+          map.set(item.name.trim().toLowerCase(), item);
+        }
+      });
+      return Array.from(map.values());
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => {
+    if (Array.isArray(settings?.customItemSuggestions)) {
+      setCustomItemSuggestions(prev => {
+        const map = new Map();
+        prev.forEach(item => {
+          if (item?.name) map.set(item.name.trim().toLowerCase(), item);
+        });
+        settings.customItemSuggestions.forEach(item => {
+          if (item?.name) map.set(item.name.trim().toLowerCase(), item);
+        });
+        return Array.from(map.values());
+      });
+    }
+  }, [settings?.customItemSuggestions]);
+
+  // Active custom dropdown tracking
+  const [activeItemDropdownIndex, setActiveItemDropdownIndex] = useState(null);
+  const [dropdownPosition, setDropdownPosition] = useState(null);
+  const itemInputRefs = useRef({});
+  const dropdownRef = useRef(null);
+
+  const updateDropdownPos = (index) => {
+    const input = itemInputRefs.current[index];
+    if (!input) return;
+    const rect = input.getBoundingClientRect();
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const openUpward = spaceBelow < 260 && rect.top > 260;
+    
+    setDropdownPosition({
+      top: openUpward ? Math.max(10, rect.top - 260) : rect.bottom + 4,
+      left: Math.max(10, Math.min(rect.left, window.innerWidth - 380)),
+      width: Math.max(rect.width, 360),
+      openUpward
+    });
+  };
+
+  useEffect(() => {
+    const handleScrollOrResize = () => {
+      if (activeItemDropdownIndex !== null) {
+        updateDropdownPos(activeItemDropdownIndex);
+      }
+    };
+    window.addEventListener('scroll', handleScrollOrResize, true);
+    window.addEventListener('resize', handleScrollOrResize);
+    return () => {
+      window.removeEventListener('scroll', handleScrollOrResize, true);
+      window.removeEventListener('resize', handleScrollOrResize);
+    };
+  }, [activeItemDropdownIndex]);
+
+  useEffect(() => {
+    const handleClickOutside = (e) => {
+      if (
+        dropdownRef.current && 
+        !dropdownRef.current.contains(e.target) &&
+        !Object.values(itemInputRefs.current).some(input => input && input.contains(e.target))
+      ) {
+        setActiveItemDropdownIndex(null);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, []);
+
+  // Customer & Party dropdown and modal states
+  const [isCustDropdownOpen, setIsCustDropdownOpen] = useState(false);
+  const [custDropdownPosition, setCustDropdownPosition] = useState(null);
+  const custInputRef = useRef(null);
+  const custDropdownRef = useRef(null);
+
+  const updateCustDropdownPos = () => {
+    const input = custInputRef.current;
+    if (!input) return;
+    const rect = input.getBoundingClientRect();
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const openUpward = spaceBelow < 320 && rect.top > 320;
+
+    setCustDropdownPosition({
+      top: openUpward ? Math.max(10, rect.top - 320) : rect.bottom + 4,
+      left: Math.max(10, Math.min(rect.left, window.innerWidth - 440)),
+      width: Math.max(rect.width, 420),
+      openUpward
+    });
+  };
+
+  useEffect(() => {
+    const handleScrollOrResize = () => {
+      if (isCustDropdownOpen) {
+        updateCustDropdownPos();
+      }
+    };
+    window.addEventListener('scroll', handleScrollOrResize, true);
+    window.addEventListener('resize', handleScrollOrResize);
+    return () => {
+      window.removeEventListener('scroll', handleScrollOrResize, true);
+      window.removeEventListener('resize', handleScrollOrResize);
+    };
+  }, [isCustDropdownOpen]);
+
+  useEffect(() => {
+    const handleClickOutside = (e) => {
+      if (
+        custDropdownRef.current &&
+        !custDropdownRef.current.contains(e.target) &&
+        custInputRef.current &&
+        !custInputRef.current.contains(e.target)
+      ) {
+        setIsCustDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, []);
+
+  // Manage Parties Modal state
+  const [isManagePartiesModalOpen, setIsManagePartiesModalOpen] = useState(false);
+  const [managePartiesSearch, setManagePartiesSearch] = useState('');
+  const [managePartiesTab, setManagePartiesTab] = useState('active'); // 'active' | 'deleted'
+
+  // Add / Edit Party Modal state: null or { isEdit, originalKey, id, customerName, customerAddress, customerPhone, customerEmail, customerGSTIN, branchTag }
+  const [partyModalData, setPartyModalData] = useState(null);
+
+  // Customer / Party Action Handlers
+  const handleSaveCustomerProfile = (profileData) => {
+    if (!profileData || (!profileData.customerName?.trim() && !profileData.customerPhone?.trim())) {
+      alert("Please provide at least a Party Name or Phone Number.");
+      return;
+    }
+
+    const cleanName = (profileData.customerName || '').trim();
+    const cleanAddress = (profileData.customerAddress || '').trim();
+    const cleanPhone = (profileData.customerPhone || '').trim();
+    const cleanEmail = (profileData.customerEmail || '').trim();
+    const cleanGSTIN = (profileData.customerGSTIN || '').trim().toUpperCase();
+    const cleanBranchTag = (profileData.branchTag || '').trim();
+
+    const newKey = getCustomerProfileKey(cleanName, cleanAddress, cleanPhone);
+    const newId = profileData.id || `cust_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+
+    const savedProfile = {
+      id: newId,
+      key: newKey,
+      customerName: cleanName,
+      customerAddress: cleanAddress,
+      customerPhone: cleanPhone,
+      customerEmail: cleanEmail,
+      customerGSTIN: cleanGSTIN,
+      branchTag: cleanBranchTag,
+      isCustom: true,
+      updatedAt: new Date().toISOString()
+    };
+
+    let updatedDeletedList = Array.isArray(settings?.deletedCustomerProfiles)
+      ? [...settings.deletedCustomerProfiles]
+      : Array.from(deletedCustomerProfiles);
+
+    if (profileData.originalKey && profileData.originalKey.toLowerCase() !== newKey.toLowerCase()) {
+      const origLower = profileData.originalKey.toLowerCase();
+      if (!updatedDeletedList.includes(origLower)) {
+        updatedDeletedList.push(origLower);
+      }
+      setDeletedCustomerProfiles(prev => new Set([...prev, origLower]));
+    }
+
+    updatedDeletedList = updatedDeletedList.filter(k => (k || '').toLowerCase() !== newKey.toLowerCase());
+    setDeletedCustomerProfiles(prev => {
+      const next = new Set(prev);
+      next.delete(newKey.toLowerCase());
+      return next;
+    });
+
+    setCustomCustomerProfiles(prev => {
+      const next = prev.filter(p => {
+        if (profileData.id && p.id === profileData.id) return false;
+        if (profileData.originalKey && p.key === profileData.originalKey) return false;
+        if (p.key === newKey) return false;
+        return true;
+      });
+      next.unshift(savedProfile);
+      try {
+        localStorage.setItem('rh_custom_customer_profiles', JSON.stringify(next));
+        localStorage.setItem('rh_deleted_customer_profiles', JSON.stringify(updatedDeletedList));
+      } catch (e) {
+        console.error('Error persisting custom customer profiles:', e);
+      }
+      return next;
+    });
+
+    const updatedSettings = {
+      ...settings,
+      customCustomerProfiles: [
+        ...(settings?.customCustomerProfiles || []).filter(p => p.key !== newKey && p.key !== profileData.originalKey),
+        savedProfile
+      ],
+      deletedCustomerProfiles: updatedDeletedList
+    };
+
+    if (typeof onUpdateSettings === 'function') {
+      onUpdateSettings(updatedSettings);
+    }
+
+    fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: systemMode, settings: updatedSettings })
+    }).catch(err => console.error('Failed to sync settings:', err));
+
+    // Update active invoice if this was for the currently selected customer
+    if (
+      !currentInvoice?.customerName ||
+      currentInvoice.customerName.trim().toLowerCase() === cleanName.toLowerCase() ||
+      (profileData.originalKey && currentInvoice.customerName.trim().toLowerCase() === (profileData.customerName || '').trim().toLowerCase())
+    ) {
+      handleSelectSavedCustomer(savedProfile);
+    }
+
+    setPartyModalData(null);
+  };
+
+  const handleDeleteCustomerProfile = (profile) => {
+    if (!profile) return;
+    const profileKey = profile.key || getCustomerProfileKey(profile.customerName, profile.customerAddress, profile.customerPhone);
+    const cleanLower = profileKey.toLowerCase();
+
+    if (!window.confirm(`Are you sure you want to delete "${profile.customerName}" (${profile.customerAddress || 'Address'}) from saved suggestions? (हटाएं)`)) {
+      return;
+    }
+
+    setDeletedCustomerProfiles(prev => {
+      const next = new Set(prev);
+      next.add(cleanLower);
+      try {
+        localStorage.setItem('rh_deleted_customer_profiles', JSON.stringify(Array.from(next)));
+      } catch (e) {}
+      return next;
+    });
+
+    setCustomCustomerProfiles(prev => {
+      const next = prev.filter(p => p.key !== profileKey && p.id !== profile.id);
+      try {
+        localStorage.setItem('rh_custom_customer_profiles', JSON.stringify(next));
+      } catch (e) {}
+      return next;
+    });
+
+    const currentDeleted = Array.isArray(settings?.deletedCustomerProfiles)
+      ? settings.deletedCustomerProfiles
+      : [];
+    const updatedDeletedList = currentDeleted.includes(cleanLower) ? currentDeleted : [...currentDeleted, cleanLower];
+    const updatedCustom = Array.isArray(settings?.customCustomerProfiles)
+      ? settings.customCustomerProfiles.filter(p => p.key !== profileKey && p.id !== profile.id)
+      : [];
+
+    const updatedSettings = {
+      ...settings,
+      deletedCustomerProfiles: updatedDeletedList,
+      customCustomerProfiles: updatedCustom
+    };
+
+    if (typeof onUpdateSettings === 'function') {
+      onUpdateSettings(updatedSettings);
+    }
+
+    fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: systemMode, settings: updatedSettings })
+    }).catch(err => console.error('Failed to sync settings:', err));
+  };
+
+  const handleRestoreCustomerProfile = (profileKey) => {
+    if (!profileKey) return;
+    const cleanLower = profileKey.toLowerCase();
+
+    setDeletedCustomerProfiles(prev => {
+      const next = new Set(prev);
+      next.delete(cleanLower);
+      try {
+        localStorage.setItem('rh_deleted_customer_profiles', JSON.stringify(Array.from(next)));
+      } catch (e) {}
+      return next;
+    });
+
+    const currentDeleted = Array.isArray(settings?.deletedCustomerProfiles)
+      ? settings.deletedCustomerProfiles
+      : [];
+    const updatedDeletedList = currentDeleted.filter(k => (k || '').toLowerCase() !== cleanLower);
+    const updatedSettings = {
+      ...settings,
+      deletedCustomerProfiles: updatedDeletedList
+    };
+
+    if (typeof onUpdateSettings === 'function') {
+      onUpdateSettings(updatedSettings);
+    }
+
+    fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: systemMode, settings: updatedSettings })
+    }).catch(err => console.error('Failed to sync settings:', err));
+  };
+
+  const handleQuickSaveCurrentAddress = () => {
+    if (!customerName || !customerName.trim()) {
+      alert("Please enter a Customer / Party Name first.");
+      return;
+    }
+    if (!customerAddress || !customerAddress.trim()) {
+      alert("Please enter a Billing Address to save.");
+      return;
+    }
+
+    handleSaveCustomerProfile({
+      customerName,
+      customerAddress,
+      customerPhone,
+      customerEmail,
+      customerGSTIN,
+      branchTag: ''
+    });
+    alert(`✅ Address saved for "${customerName.trim()}"! (नया पता सुरक्षित हो गया है)`);
+  };
+
+  // Extract all raw unique item suggestions from custom suggestions, inventory & past invoices
+  const allRawItemSuggestions = useMemo(() => {
     const map = new Map();
+
+    // 1. Priority: Custom/Edited suggestions
+    (customItemSuggestions || []).forEach(p => {
+      if (p.name && p.name.trim()) {
+        const cleanName = p.name.trim();
+        const key = cleanName.toLowerCase();
+        if (!map.has(key)) {
+          map.set(key, {
+            name: cleanName,
+            rate: (p.rate !== undefined && p.rate !== null && p.rate !== '') ? p.rate : '',
+            meter: (p.meter !== undefined && p.meter !== null && p.meter !== '') ? p.meter : '6.20',
+            hsn: p.hsn || '5208',
+            unit: p.unit || 'Pcs',
+            sku: p.sku || 'CUSTOM'
+          });
+        }
+      }
+    });
+
+    // 2. Inventory products
     (inventory || []).forEach(p => {
       if (p.name && p.name.trim()) {
         const cleanName = p.name.trim();
@@ -467,6 +1013,7 @@ export default function PosConsole({
       }
     });
 
+    // 3. Past Invoices items
     const sourceInvoices = (allInvoices && allInvoices.length > 0) ? allInvoices : invoices;
     (sourceInvoices || []).forEach(inv => {
       (inv.items || []).forEach(it => {
@@ -488,7 +1035,227 @@ export default function PosConsole({
     });
 
     return Array.from(map.values());
-  }, [inventory, invoices, allInvoices]);
+  }, [customItemSuggestions, inventory, invoices, allInvoices]);
+
+  // Active suggestions with deleted / typo names filtered out
+  const itemSuggestions = useMemo(() => {
+    return allRawItemSuggestions.filter(s => !deletedItemSuggestions.has(s.name.trim().toLowerCase()));
+  }, [allRawItemSuggestions, deletedItemSuggestions]);
+
+  // Permanent Delete Suggestion
+  const handleDeleteSuggestion = (nameToDelete) => {
+    if (!nameToDelete || !nameToDelete.trim()) return;
+    const clean = nameToDelete.trim();
+    const cleanLower = clean.toLowerCase();
+
+    setDeletedItemSuggestions(prev => {
+      const next = new Set(prev);
+      next.add(cleanLower);
+      try {
+        localStorage.setItem('rh_deleted_item_suggestions', JSON.stringify(Array.from(next)));
+      } catch (e) {
+        console.error('Error saving deleted item suggestions:', e);
+      }
+      return next;
+    });
+
+    const currentDeleted = Array.isArray(settings?.deletedItemSuggestions) 
+      ? settings.deletedItemSuggestions 
+      : [];
+    if (!currentDeleted.includes(clean)) {
+      const updatedDeletedList = [...currentDeleted, clean];
+      const updatedSettings = {
+        ...settings,
+        deletedItemSuggestions: updatedDeletedList
+      };
+      if (typeof onUpdateSettings === 'function') {
+        onUpdateSettings(updatedSettings);
+      }
+      fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: systemMode, settings: updatedSettings })
+      }).catch(err => console.error('Failed to sync settings:', err));
+    }
+
+    if (typeof onDeleteProduct === 'function' && Array.isArray(inventory)) {
+      const prod = inventory.find(p => p.name && p.name.trim().toLowerCase() === cleanLower);
+      if (prod) {
+        onDeleteProduct(prod.id);
+      }
+    }
+  };
+
+  // Restore Suggestion
+  const handleRestoreSuggestion = (nameToRestore) => {
+    if (!nameToRestore) return;
+    const cleanLower = nameToRestore.trim().toLowerCase();
+
+    setDeletedItemSuggestions(prev => {
+      const next = new Set(prev);
+      next.delete(cleanLower);
+      try {
+        localStorage.setItem('rh_deleted_item_suggestions', JSON.stringify(Array.from(next)));
+      } catch (e) {}
+      return next;
+    });
+
+    const currentDeleted = Array.isArray(settings?.deletedItemSuggestions) 
+      ? settings.deletedItemSuggestions 
+      : [];
+    const updated = currentDeleted.filter(s => s.trim().toLowerCase() !== cleanLower);
+    const updatedSettings = {
+      ...settings,
+      deletedItemSuggestions: updated
+    };
+    if (typeof onUpdateSettings === 'function') {
+      onUpdateSettings(updatedSettings);
+    }
+    fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: systemMode, settings: updatedSettings })
+    }).catch(err => console.error('Failed to sync settings:', err));
+  };
+
+  const handleSelectItemSuggestion = (index, suggestion) => {
+    const updatedItems = [...items];
+    const prevItem = updatedItems[index] || {};
+    updatedItems[index] = {
+      ...prevItem,
+      name: suggestion.name,
+      rate: (suggestion.rate !== undefined && suggestion.rate !== null && suggestion.rate !== '') 
+        ? suggestion.rate 
+        : prevItem.rate,
+      meter: (suggestion.meter !== undefined && suggestion.meter !== null && suggestion.meter !== '') 
+        ? suggestion.meter 
+        : (prevItem.meter || '6.20'),
+      hsn: suggestion.hsn || prevItem.hsn || '5208',
+      unit: suggestion.unit || prevItem.unit || 'Pcs',
+      sku: suggestion.sku || prevItem.sku || 'CUSTOM',
+    };
+    onUpdateCurrentInvoice({ ...currentInvoice, items: updatedItems });
+    setActiveItemDropdownIndex(null);
+  };
+
+  // Save edited suggestion (updates name, rate, meter, hsn and replaces old typo name)
+  const handleSaveEditedSuggestion = (e) => {
+    if (e) e.preventDefault();
+    if (!editingSuggestion || !editingSuggestion.name || !editingSuggestion.name.trim()) return;
+
+    const oldName = (editingSuggestion.originalName || '').trim();
+    const oldKey = oldName.toLowerCase();
+    const newName = editingSuggestion.name.trim();
+    const newKey = newName.toLowerCase();
+
+    // 1. If name was modified, hide the old misspelled name permanently
+    if (oldKey && oldKey !== newKey) {
+      setDeletedItemSuggestions(prev => {
+        const next = new Set(prev);
+        next.add(oldKey);
+        try {
+          localStorage.setItem('rh_deleted_item_suggestions', JSON.stringify(Array.from(next)));
+        } catch (err) {}
+        return next;
+      });
+    }
+
+    // Un-delete newKey if it was previously marked deleted
+    setDeletedItemSuggestions(prev => {
+      if (prev.has(newKey)) {
+        const next = new Set(prev);
+        next.delete(newKey);
+        try {
+          localStorage.setItem('rh_deleted_item_suggestions', JSON.stringify(Array.from(next)));
+        } catch (err) {}
+        return next;
+      }
+      return prev;
+    });
+
+    // 2. Add / Update in customItemSuggestions
+    const newSuggestionObj = {
+      name: newName,
+      rate: editingSuggestion.rate !== '' ? editingSuggestion.rate : '',
+      meter: editingSuggestion.meter || '6.20',
+      hsn: editingSuggestion.hsn || '5208',
+      unit: editingSuggestion.unit || 'Pcs',
+      sku: 'CUSTOM'
+    };
+
+    setCustomItemSuggestions(prev => {
+      const filtered = prev.filter(p => p.name.trim().toLowerCase() !== oldKey && p.name.trim().toLowerCase() !== newKey);
+      const updated = [newSuggestionObj, ...filtered];
+      try {
+        localStorage.setItem('rh_custom_item_suggestions', JSON.stringify(updated));
+      } catch (err) {}
+      return updated;
+    });
+
+    // 3. Persist to settings & backend database
+    const currentDeleted = Array.isArray(settings?.deletedItemSuggestions) 
+      ? settings.deletedItemSuggestions 
+      : [];
+    let updatedDeleted = currentDeleted;
+    if (oldKey && oldKey !== newKey && !currentDeleted.map(x => x.toLowerCase()).includes(oldKey)) {
+      updatedDeleted = [...currentDeleted, oldName];
+    }
+    updatedDeleted = updatedDeleted.filter(x => x.toLowerCase() !== newKey);
+
+    const currentCustom = Array.isArray(settings?.customItemSuggestions)
+      ? settings.customItemSuggestions
+      : [];
+    const updatedCustom = [
+      newSuggestionObj,
+      ...currentCustom.filter(p => p.name.trim().toLowerCase() !== oldKey && p.name.trim().toLowerCase() !== newKey)
+    ];
+
+    const updatedSettings = {
+      ...settings,
+      deletedItemSuggestions: updatedDeleted,
+      customItemSuggestions: updatedCustom
+    };
+
+    if (typeof onUpdateSettings === 'function') {
+      onUpdateSettings(updatedSettings);
+    }
+    fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: systemMode, settings: updatedSettings })
+    }).catch(err => console.error('Failed to sync settings:', err));
+
+    // 4. If product exists in catalog inventory, update its name and specs in inventory
+    if (typeof onUpdateProduct === 'function' && Array.isArray(inventory)) {
+      const prod = inventory.find(p => p.name && p.name.trim().toLowerCase() === oldKey);
+      if (prod) {
+        onUpdateProduct(prod.id, {
+          name: newName,
+          rate: editingSuggestion.rate !== '' ? editingSuggestion.rate : prod.rate,
+          meter: editingSuggestion.meter || prod.meter,
+          hsn: editingSuggestion.hsn || prod.hsn
+        });
+      }
+    }
+
+    // 5. If the current active row has the old name, update it to the new corrected name
+    if (activeItemDropdownIndex !== null && items[activeItemDropdownIndex]) {
+      const currentRow = items[activeItemDropdownIndex];
+      if (!currentRow.name || currentRow.name.trim().toLowerCase() === oldKey) {
+        const updatedItems = [...items];
+        updatedItems[activeItemDropdownIndex] = {
+          ...currentRow,
+          name: newName,
+          rate: editingSuggestion.rate !== '' ? editingSuggestion.rate : currentRow.rate,
+          meter: editingSuggestion.meter || currentRow.meter,
+          hsn: editingSuggestion.hsn || currentRow.hsn
+        };
+        onUpdateCurrentInvoice({ ...currentInvoice, items: updatedItems });
+      }
+    }
+
+    setEditingSuggestion(null);
+  };
 
   // Item row operations
   const handleItemRowChange = (index, field, value) => {
@@ -574,7 +1341,15 @@ export default function PosConsole({
 
   // Submit complete invoice / credit note
   const handleCommit = (e, shouldPrint) => {
-    e.preventDefault();
+    if (e && e.preventDefault) e.preventDefault();
+    if (!invoiceNo || !invoiceNo.trim()) {
+      alert("Please enter a valid Invoice Number.");
+      return;
+    }
+    if (isCreditNote && (!originalInvoiceNo || !originalInvoiceNo.trim())) {
+      alert("Please enter the Original Tax Invoice Number for this Credit Note.");
+      return;
+    }
     if (items.length === 0) {
       alert("No products have been added. Please select items from the stock catalogue card shelf.");
       return;
@@ -625,7 +1400,13 @@ export default function PosConsole({
   });
 
   return (
-    <form onSubmit={(e) => handleCommit(e, false)} className="pos-split-container d-flex gap-5 flex-wrap w-full animate-fade-in" style={{ alignItems: 'stretch' }}>
+    <div 
+      className="pos-split-container d-flex gap-5 flex-wrap w-full animate-fade-in" 
+      style={{ alignItems: 'stretch' }}
+      autoComplete="off"
+      data-lpignore="true"
+      data-form-type="other"
+    >
       
       {/* 2/3 LEFT PANEL: Invoice Builder Grid */}
       <div className="d-flex flex-column gap-5" style={{ flex: '1 1 65%', minWidth: '320px' }}>
@@ -651,9 +1432,41 @@ export default function PosConsole({
                 </span>
               )}
 
+              {/* Customer & Party Management Header Action Buttons */}
+              <button 
+                type="button" 
+                className="btn btn-secondary btn-sm"
+                onClick={() => setIsManagePartiesModalOpen(true)}
+                title="Manage customer profiles, saved addresses, edit or delete wrong addresses (ग्राहक व पते प्रबंधित करें)"
+                style={{ display: 'flex', alignItems: 'center', gap: '5px' }}
+              >
+                <UserCheck size={14} className="text-amber-400" />
+                Manage Parties / पते ({savedCustomers.length})
+              </button>
+
+              <button 
+                type="button" 
+                className="btn btn-secondary btn-sm"
+                onClick={() => setPartyModalData({
+                  isEdit: false,
+                  customerName: customerName || '',
+                  customerAddress: customerAddress || '',
+                  customerPhone: customerPhone || '',
+                  customerEmail: customerEmail || '',
+                  customerGSTIN: customerGSTIN || '',
+                  branchTag: ''
+                })}
+                title="Add new customer / supplier party and address (नया पार्टी व पता जोड़ें)"
+                style={{ display: 'flex', alignItems: 'center', gap: '5px', borderColor: '#10b981', color: '#10b981' }}
+              >
+                <Plus size={14} />
+                + Add Party (+ पार्टी)
+              </button>
+
               {/* Prominent Top Action Buttons */}
               <button
-                type="submit"
+                type="button"
+                onClick={(e) => handleCommit(e, false)}
                 className={`btn btn-sm ${isCreditNote ? 'btn-rose' : (isPurchaseNote ? 'btn-primary' : 'btn-emerald')}`}
                 style={{ fontWeight: '700', padding: '7px 14px', backgroundColor: isCreditNote ? '#dc2626' : (isPurchaseNote ? '#8b5cf6' : undefined), borderColor: isPurchaseNote ? '#8b5cf6' : undefined }}
                 title="Save Bill to Database"
@@ -682,10 +1495,15 @@ export default function PosConsole({
               </label>
               <input
                 id="invoiceNoInput"
+                name="bill_no_code"
                 type="text"
                 value={invoiceNo}
                 onChange={(e) => handleInputChange('invoiceNo', e.target.value)}
                 placeholder={isPurchaseNote ? "e.g. AH-PN-2026-0001" : (isCreditNote ? "e.g. RH-CN-2026-0001" : "e.g. RH-2026-0001")}
+                autoComplete="off"
+                data-lpignore="true"
+                data-form-type="other"
+                spellCheck="false"
                 required
               />
             </div>
@@ -712,12 +1530,47 @@ export default function PosConsole({
                 </label>
                 <input
                   id="origInvoiceNo"
+                  name="orig_bill_no"
                   type="text"
+                  list="reoti-orig-invoices"
                   value={originalInvoiceNo}
-                  onChange={(e) => handleInputChange('originalInvoiceNo', e.target.value)}
-                  placeholder="e.g. RH-2026-0293"
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const reotiBills = (allInvoices && allInvoices.length > 0 ? allInvoices : invoices).filter(
+                      inv => !inv.isCreditNote && !(inv.invoiceNo && inv.invoiceNo.includes('CN')) && (inv.storeMode === 'reoti' || (inv.invoiceNo && inv.invoiceNo.startsWith('RH-')))
+                    );
+                    const matched = reotiBills.find(inv => inv.invoiceNo && inv.invoiceNo.trim().toUpperCase() === val.trim().toUpperCase());
+                    if (matched) {
+                      onUpdateCurrentInvoice({
+                        ...currentInvoice,
+                        originalInvoiceNo: matched.invoiceNo,
+                        originalInvoiceDate: currentInvoice.originalInvoiceDate || matched.date || '',
+                        customerName: currentInvoice.customerName || matched.customerName || '',
+                        customerPhone: currentInvoice.customerPhone || matched.customerPhone || '',
+                        customerEmail: currentInvoice.customerEmail || matched.customerEmail || '',
+                        customerAddress: currentInvoice.customerAddress || matched.customerAddress || '',
+                        customerGSTIN: currentInvoice.customerGSTIN || matched.customerGSTIN || ''
+                      });
+                    } else {
+                      handleInputChange('originalInvoiceNo', val);
+                    }
+                  }}
+                  placeholder="e.g. RH-2026-0303"
+                  autoComplete="off"
+                  data-lpignore="true"
+                  data-form-type="other"
+                  spellCheck="false"
                   required={isCreditNote}
                 />
+                <datalist id="reoti-orig-invoices">
+                  {(allInvoices && allInvoices.length > 0 ? allInvoices : invoices)
+                    .filter(inv => !inv.isCreditNote && !(inv.invoiceNo && inv.invoiceNo.includes('CN')) && (inv.storeMode === 'reoti' || (inv.invoiceNo && inv.invoiceNo.startsWith('RH-'))))
+                    .map(inv => (
+                      <option key={inv.invoiceNo} value={inv.invoiceNo}>
+                        {inv.customerName ? `${inv.customerName} (${inv.date || ''})` : inv.date}
+                      </option>
+                    ))}
+                </datalist>
               </div>
               <div>
                 <label htmlFor="origInvoiceDate" style={{ fontWeight: '600', color: '#ef4444' }}>
@@ -752,34 +1605,119 @@ export default function PosConsole({
 
           <div className="grid-3">
             <div>
-              <label htmlFor="custName">{isPurchaseNote ? 'Supplier / Weaver Name' : 'Customer Name'}</label>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                <label htmlFor="rh_party_query_no_autofill" style={{ margin: 0 }}>
+                  {isPurchaseNote ? 'Supplier / Weaver Name' : 'Customer Name'}
+                </label>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <button
+                    type="button"
+                    onClick={() => setIsManagePartiesModalOpen(true)}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      color: '#d4af37',
+                      fontSize: '0.75rem',
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '3px',
+                      padding: 0
+                    }}
+                    title="Manage saved party names and addresses (ग्राहक व पते)"
+                  >
+                    <UserCheck size={12} /> Manage ({savedCustomers.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPartyModalData({
+                      isEdit: false,
+                      customerName: customerName || '',
+                      customerAddress: customerAddress || '',
+                      customerPhone: customerPhone || '',
+                      customerEmail: customerEmail || '',
+                      customerGSTIN: customerGSTIN || '',
+                      branchTag: ''
+                    })}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      color: '#10b981',
+                      fontSize: '0.75rem',
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '2px',
+                      padding: 0
+                    }}
+                    title="Add new party & address (+ पार्टी)"
+                  >
+                    <Plus size={12} /> + Add
+                  </button>
+                </div>
+              </div>
               <input
-                id="custName"
+                ref={custInputRef}
+                id="rh_party_query_no_autofill"
+                name="rh_party_query_no_autofill"
                 type="text"
-                list="saved-customer-names-list"
+                readOnly
+                onMouseDown={(e) => {
+                  e.target.readOnly = false;
+                }}
+                onTouchStart={(e) => {
+                  e.target.readOnly = false;
+                }}
+                onKeyDown={(e) => {
+                  e.target.readOnly = false;
+                }}
+                onFocus={(e) => {
+                  e.target.readOnly = false;
+                  setIsCustDropdownOpen(true);
+                  updateCustDropdownPos();
+                }}
+                onBlur={(e) => {
+                  e.target.readOnly = true;
+                }}
+                onClick={(e) => {
+                  e.target.readOnly = false;
+                  setIsCustDropdownOpen(true);
+                  updateCustDropdownPos();
+                }}
+                onChange={(e) => {
+                  handleInputChange('customerName', e.target.value);
+                  setIsCustDropdownOpen(true);
+                  updateCustDropdownPos();
+                }}
                 value={customerName}
-                onChange={(e) => handleInputChange('customerName', e.target.value)}
                 placeholder={isPurchaseNote ? "Weaver / Vendor Name" : "Walk-in Customer / Client Name"}
-                autoComplete="on"
+                autoComplete="one-time-code"
+                data-lpignore="true"
+                data-form-type="other"
+                data-1p-ignore="true"
+                data-dashlane-ignore="true"
+                data-bwignore="true"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded={isCustDropdownOpen}
+                aria-haspopup="listbox"
+                spellCheck="false"
               />
-              <datalist id="saved-customer-names-list">
-                {savedCustomers.filter(c => c.customerName).map((c, i) => (
-                  <option key={i} value={c.customerName}>
-                    {c.customerPhone ? `Phone: ${c.customerPhone}` : ''} {c.customerAddress ? `| ${c.customerAddress}` : ''}
-                  </option>
-                ))}
-              </datalist>
             </div>
             <div>
               <label htmlFor="custPhone">{isPurchaseNote ? 'Supplier Phone Number' : 'Phone Number'}</label>
               <input
                 id="custPhone"
+                name="rh_party_mobile_no"
                 type="text"
                 list="saved-customer-phones-list"
                 value={customerPhone}
                 onChange={(e) => handleInputChange('customerPhone', e.target.value)}
                 placeholder="+91 XXXXX XXXXX"
-                autoComplete="on"
+                autoComplete="one-time-code"
+                data-lpignore="true"
+                data-form-type="other"
+                spellCheck="false"
               />
               <datalist id="saved-customer-phones-list">
                 {savedCustomers.filter(c => c.customerPhone).map((c, i) => (
@@ -793,33 +1731,73 @@ export default function PosConsole({
               <label htmlFor="custEmail">{isPurchaseNote ? 'Supplier Email' : 'Email Address'}</label>
               <input
                 id="custEmail"
+                name="rh_party_mail_id"
                 type="email"
                 value={customerEmail}
                 onChange={(e) => handleInputChange('customerEmail', e.target.value)}
                 placeholder="vendor@email.com"
+                autoComplete="one-time-code"
+                data-lpignore="true"
+                data-form-type="other"
+                spellCheck="false"
               />
             </div>
           </div>
           <div className="grid-2">
             <div>
-              <label htmlFor="custAddress">{isPurchaseNote ? 'Supplier Address' : 'Billing Address'}</label>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                <label htmlFor="custAddress" style={{ margin: 0 }}>
+                  {isPurchaseNote ? 'Supplier Address' : 'Billing Address'}
+                </label>
+                {customerName?.trim() && customerAddress?.trim() && (
+                  <button
+                    type="button"
+                    onClick={handleQuickSaveCurrentAddress}
+                    title="Save this address for this party so it appears in suggestions (यह पता सेव करें)"
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      color: '#fbbf24',
+                      fontSize: '0.75rem',
+                      fontWeight: '700',
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '4px',
+                      padding: 0
+                    }}
+                  >
+                    <Save size={11} /> Save Address (पता सेव करें)
+                  </button>
+                )}
+              </div>
               <input
                 id="custAddress"
+                name="rh_party_delivery_addr"
                 type="text"
                 value={customerAddress}
                 onChange={(e) => handleInputChange('customerAddress', e.target.value)}
                 placeholder="Weaver Workshop / Supplier Address"
+                autoComplete="one-time-code"
+                data-lpignore="true"
+                data-form-type="other"
+                spellCheck="false"
               />
             </div>
             <div>
               <label htmlFor="custGSTIN">{isPurchaseNote ? 'Supplier GSTIN (if applicable)' : 'Customer GSTIN (if applicable)'}</label>
               <input
                 id="custGSTIN"
+                name="rh_party_tax_gstin"
                 type="text"
                 value={customerGSTIN}
                 onChange={(e) => handleInputChange('customerGSTIN', e.target.value.toUpperCase())}
                 placeholder="e.g. 09ABCDE1234F1Z5"
                 style={{ textTransform: 'uppercase' }}
+                autoComplete="one-time-code"
+                data-lpignore="true"
+                data-form-type="other"
+                spellCheck="false"
               />
             </div>
           </div>
@@ -830,6 +1808,15 @@ export default function PosConsole({
           <div className="d-flex justify-between align-center border-bottom pb-2">
             <h3 className="brand-heading text-gold" style={{ fontSize: '1.2rem' }}>Bill Details (Voucher Rows)</h3>
             <div className="d-flex gap-2">
+              <button 
+                type="button" 
+                className="btn btn-secondary btn-sm"
+                onClick={() => setIsManageNamesModalOpen(true)}
+                title="Manage all saved item names, delete wrong names or restore deleted names (नाम सूची साफ करें)"
+                style={{ display: 'flex', alignItems: 'center', gap: '5px' }}
+              >
+                <Edit size={13} /> Manage Names ({itemSuggestions.length})
+              </button>
               <button type="button" className="btn btn-secondary btn-sm" onClick={handleAddCustomItem}>
                 <PlusCircle size={14} /> Add Custom item row
               </button>
@@ -840,12 +1827,13 @@ export default function PosConsole({
             <table className="custom-table" style={{ fontSize: '0.9rem' }}>
               <thead>
                 <tr>
-                  <th style={{ width: '34%' }}>Item / Description</th>
+                  <th style={{ width: '5%', textAlign: 'center' }}>#</th>
+                  <th style={{ width: '31%' }}>Item / Description</th>
                   <th style={{ width: '13%', textAlign: 'center' }}>Meter (कट/मीटर)</th>
-                  <th style={{ width: '14%' }}>Rate (₹)</th>
+                  <th style={{ width: '13%' }}>Rate (₹)</th>
                   <th style={{ width: '10%', textAlign: 'center' }}>Qty</th>
                   <th style={{ width: '9%' }}>Unit</th>
-                  <th style={{ width: '15%', textAlign: 'right' }}>Total (₹)</th>
+                  <th style={{ width: '14%', textAlign: 'right' }}>Total (₹)</th>
                   <th style={{ width: '5%', textAlign: 'center' }}></th>
                 </tr>
               </thead>
@@ -857,17 +1845,50 @@ export default function PosConsole({
 
                   return (
                     <tr key={item.productId || index} style={isUnderstocked ? { backgroundColor: 'rgba(239, 68, 68, 0.03)' } : {}}>
+                      {/* Row Numbering */}
+                      <td style={{ textAlign: 'center', verticalAlign: 'middle', padding: '6px 4px' }}>
+                        <span style={{ 
+                          display: 'inline-flex', 
+                          alignItems: 'center', 
+                          justifyContent: 'center', 
+                          width: '26px', 
+                          height: '26px', 
+                          borderRadius: '6px', 
+                          backgroundColor: 'rgba(212, 175, 55, 0.14)', 
+                          border: '1px solid rgba(212, 175, 55, 0.35)', 
+                          color: 'var(--gold-color, #fbbf24)', 
+                          fontWeight: '800', 
+                          fontSize: '0.86rem' 
+                        }}>
+                          {index + 1}
+                        </span>
+                      </td>
+
                       {/* Name input & HSN */}
                       <td>
-                        <div className="d-flex flex-column gap-1">
+                        <div className="d-flex flex-column gap-1" style={{ position: 'relative' }}>
                           <input
+                            ref={(el) => { itemInputRefs.current[index] = el; }}
                             type="text"
-                            list="custom-item-suggestions-list"
                             value={item.name}
-                            onChange={(e) => handleItemRowChange(index, 'name', e.target.value)}
+                            onChange={(e) => {
+                              handleItemRowChange(index, 'name', e.target.value);
+                              setActiveItemDropdownIndex(index);
+                              updateDropdownPos(index);
+                            }}
+                            onFocus={() => {
+                              setActiveItemDropdownIndex(index);
+                              updateDropdownPos(index);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') {
+                                setActiveItemDropdownIndex(null);
+                              }
+                            }}
                             placeholder={isCreditNote ? 'Returned Fabric / Item' : 'Custom Fabric / Item'}
                             style={{ padding: '6px' }}
-                            autoComplete="on"
+                            autoComplete="off"
+                            spellCheck="false"
                           />
                           <div className="d-flex align-center gap-2" style={{ paddingLeft: '2px', fontSize: '0.75rem' }}>
                             <span className="text-muted">HSN:</span>
@@ -967,7 +1988,7 @@ export default function PosConsole({
                 })}
                 {items.length === 0 && (
                   <tr>
-                    <td colSpan={7} className="text-center text-muted" style={{ padding: '24px' }}>
+                    <td colSpan={8} className="text-center text-muted" style={{ padding: '24px' }}>
                       Your billing list is empty. Click items in the stock panel on the right side to add them.
                     </td>
                   </tr>
@@ -976,7 +1997,7 @@ export default function PosConsole({
               {items.length > 0 && (
                 <tfoot>
                   <tr style={{ borderTop: '2px solid var(--border-color)', fontWeight: 'bold', backgroundColor: 'var(--card-bg-subtle)' }}>
-                    <td colSpan={3} style={{ textAlign: 'right', padding: '10px 12px' }}>Total Quantity:</td>
+                    <td colSpan={4} style={{ textAlign: 'right', padding: '10px 12px' }}>Total Quantity:</td>
                     <td style={{ textAlign: 'center', padding: '10px 12px' }}>
                       <span className="badge badge-primary" style={{ fontSize: '0.9rem', padding: '4px 10px' }}>
                         {totalQty}
@@ -989,11 +2010,6 @@ export default function PosConsole({
                 </tfoot>
               )}
             </table>
-            <datalist id="custom-item-suggestions-list">
-              {itemSuggestions.map((s, i) => (
-                <option key={i} value={s.name} />
-              ))}
-            </datalist>
           </div>
         </div>
 
@@ -1212,7 +2228,8 @@ export default function PosConsole({
                 <RotateCcw size={16} /> Reset
               </button>
               <button
-                type="submit"
+                type="button"
+                onClick={(e) => handleCommit(e, false)}
                 className={`btn ${isCreditNote ? 'btn-rose' : (isPurchaseNote ? 'btn-primary' : 'btn-emerald')}`}
                 style={{ flex: 1.2, backgroundColor: isCreditNote ? '#dc2626' : (isPurchaseNote ? '#8b5cf6' : undefined), borderColor: isPurchaseNote ? '#8b5cf6' : undefined }}
                 title={isPurchaseNote ? "Save purchase note ledger" : (isCreditNote ? "Save credit note ledger" : "Save bill transaction ledger")}
@@ -1521,6 +2538,1644 @@ export default function PosConsole({
           </div>
         </div>
       )}
-    </form>
+
+      {/* Floating Customer & Party Suggestions Autocomplete Dropdown */}
+      {typeof document !== 'undefined' && isCustDropdownOpen && custDropdownPosition && (() => {
+        const query = (customerName || '').trim().toLowerCase();
+        const matches = savedCustomers.filter(c => {
+          if (!query) return true;
+          return (
+            (c.customerName && c.customerName.toLowerCase().includes(query)) ||
+            (c.customerPhone && c.customerPhone.includes(query)) ||
+            (c.customerAddress && c.customerAddress.toLowerCase().includes(query)) ||
+            (c.customerGSTIN && c.customerGSTIN.toLowerCase().includes(query))
+          );
+        }).slice(0, 30);
+
+        return createPortal(
+          <div
+            ref={custDropdownRef}
+            className="customer-suggestions-floating-menu"
+            style={{
+              position: 'fixed',
+              top: `${custDropdownPosition.top}px`,
+              left: `${custDropdownPosition.left}px`,
+              width: `${custDropdownPosition.width}px`,
+              maxHeight: '340px',
+              backgroundColor: '#0f172a',
+              border: '1.5px solid #d4af37',
+              borderRadius: '8px',
+              boxShadow: '0 16px 40px rgba(0, 0, 0, 0.8), 0 4px 16px rgba(0, 0, 0, 0.6)',
+              zIndex: 999999,
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+              fontFamily: 'inherit'
+            }}
+          >
+            {/* Header */}
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              padding: '8px 12px',
+              backgroundColor: '#1e293b',
+              borderBottom: '1px solid rgba(212, 175, 55, 0.25)',
+              fontSize: '11.5px',
+              color: '#94a3b8'
+            }}>
+              <span style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: '700' }}>
+                <span style={{ color: '#d4af37' }}>👥 Saved Parties & Addresses ({matches.length})</span>
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <button
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setIsCustDropdownOpen(false);
+                    setPartyModalData({
+                      isEdit: false,
+                      customerName: customerName || '',
+                      customerAddress: '',
+                      customerPhone: '',
+                      customerEmail: '',
+                      customerGSTIN: '',
+                      branchTag: ''
+                    });
+                  }}
+                  style={{
+                    backgroundColor: 'rgba(16, 185, 129, 0.2)',
+                    border: '1px solid rgba(16, 185, 129, 0.5)',
+                    color: '#10b981',
+                    borderRadius: '4px',
+                    padding: '2px 8px',
+                    fontSize: '11px',
+                    fontWeight: '700',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '3px'
+                  }}
+                  title="Add new customer / supplier party and address"
+                >
+                  <Plus size={11} /> + Add New Party
+                </button>
+                <button
+                  type="button"
+                  onMouseDown={(e) => { e.preventDefault(); setIsCustDropdownOpen(false); }}
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    color: '#94a3b8',
+                    cursor: 'pointer',
+                    fontSize: '13px',
+                    fontWeight: '700',
+                    padding: '0 4px'
+                  }}
+                  title="Close suggestions"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            {/* Suggestions list */}
+            <div style={{ overflowY: 'auto', flex: 1, padding: '4px 0' }}>
+              {matches.length === 0 ? (
+                <div style={{ padding: '16px', textAlign: 'center', color: '#94a3b8', fontSize: '0.85rem' }}>
+                  No saved parties found for "{customerName}".
+                  <div style={{ marginTop: '8px' }}>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        setIsCustDropdownOpen(false);
+                        setPartyModalData({
+                          isEdit: false,
+                          customerName: customerName || '',
+                          customerAddress: '',
+                          customerPhone: '',
+                          customerEmail: '',
+                          customerGSTIN: '',
+                          branchTag: ''
+                        });
+                      }}
+                      className="btn btn-primary btn-sm"
+                      style={{ fontSize: '0.75rem', padding: '4px 10px' }}
+                    >
+                      <Plus size={12} /> Add "{customerName}" as New Party
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                matches.map((c, idx) => {
+                  const sameNameCount = savedCustomers.filter(other => 
+                    other.customerName && c.customerName && other.customerName.trim().toLowerCase() === c.customerName.trim().toLowerCase()
+                  ).length;
+                  const isMultipleAddress = sameNameCount > 1;
+
+                  return (
+                    <div
+                      key={c.id || idx}
+                      className="suggestion-dropdown-item"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                      }}
+                      onClick={() => {
+                        handleSelectSavedCustomer(c);
+                        setIsCustDropdownOpen(false);
+                      }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: '8px 12px',
+                        cursor: 'pointer',
+                        borderBottom: idx === matches.length - 1 ? 'none' : '1px solid rgba(255, 255, 255, 0.05)',
+                        transition: 'background-color 0.15s ease',
+                        gap: '8px'
+                      }}
+                      onMouseEnter={(e) => {
+                        e.currentTarget.style.backgroundColor = 'rgba(212, 175, 55, 0.14)';
+                      }}
+                      onMouseLeave={(e) => {
+                        e.currentTarget.style.backgroundColor = 'transparent';
+                      }}
+                    >
+                      {/* Left: Party Name, Address, Details */}
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', flex: 1, minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          <span style={{
+                            fontSize: '13px',
+                            fontWeight: '700',
+                            color: '#f8fafc'
+                          }}>
+                            {c.customerName || 'Unnamed Party'}
+                          </span>
+                          {isMultipleAddress && (
+                            <span style={{
+                              fontSize: '10px',
+                              backgroundColor: 'rgba(245, 158, 11, 0.2)',
+                              color: '#fbbf24',
+                              border: '1px solid rgba(245, 158, 11, 0.4)',
+                              borderRadius: '4px',
+                              padding: '1px 5px',
+                              fontWeight: '600'
+                            }}>
+                              ⚡ Multiple Addresses / Branches
+                            </span>
+                          )}
+                          {c.branchTag && (
+                            <span style={{
+                              fontSize: '10px',
+                              backgroundColor: 'rgba(56, 189, 248, 0.15)',
+                              color: '#38bdf8',
+                              border: '1px solid rgba(56, 189, 248, 0.35)',
+                              borderRadius: '4px',
+                              padding: '1px 5px'
+                            }}>
+                              {c.branchTag}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Address row */}
+                        <div style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '4px',
+                          fontSize: '11.5px',
+                          color: c.customerAddress ? '#fbbf24' : '#64748b',
+                          fontWeight: c.customerAddress ? '600' : 'normal'
+                        }}>
+                          <MapPin size={12} style={{ flexShrink: 0, color: c.customerAddress ? '#fbbf24' : '#64748b' }} />
+                          <span style={{
+                            whiteSpace: 'nowrap',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis'
+                          }}>
+                            {c.customerAddress || 'No address specified'}
+                          </span>
+                        </div>
+
+                        {/* Phone & GSTIN row */}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '11px', color: '#94a3b8' }}>
+                          {c.customerPhone && (
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                              <Phone size={11} className="text-cyan-400" /> {c.customerPhone}
+                            </span>
+                          )}
+                          {c.customerGSTIN && (
+                            <span style={{ color: '#a78bfa', fontWeight: '600' }}>
+                              GSTIN: {c.customerGSTIN}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Right: Edit & Delete buttons */}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          title={`Edit "${c.customerName}" (पता या नाम बदलें)`}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setIsCustDropdownOpen(false);
+                            setPartyModalData({
+                              isEdit: true,
+                              originalKey: c.key,
+                              id: c.id,
+                              customerName: c.customerName,
+                              customerAddress: c.customerAddress,
+                              customerPhone: c.customerPhone,
+                              customerEmail: c.customerEmail,
+                              customerGSTIN: c.customerGSTIN,
+                              branchTag: c.branchTag || ''
+                            });
+                          }}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '3px',
+                            backgroundColor: 'rgba(212, 175, 55, 0.15)',
+                            border: '1px solid rgba(212, 175, 55, 0.45)',
+                            color: '#fbbf24',
+                            borderRadius: '4px',
+                            padding: '4px 7px',
+                            fontSize: '11px',
+                            fontWeight: '700',
+                            cursor: 'pointer',
+                            transition: 'all 0.15s'
+                          }}
+                        >
+                          <Edit size={11} /> Edit
+                        </button>
+
+                        <button
+                          type="button"
+                          title={`Delete this address for "${c.customerName}" (हटाएं)`}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeleteCustomerProfile(c);
+                          }}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '3px',
+                            backgroundColor: 'rgba(239, 68, 68, 0.15)',
+                            border: '1px solid rgba(239, 68, 68, 0.4)',
+                            color: '#ef4444',
+                            borderRadius: '4px',
+                            padding: '4px 7px',
+                            fontSize: '11px',
+                            fontWeight: '700',
+                            cursor: 'pointer',
+                            transition: 'all 0.15s'
+                          }}
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Footer */}
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              padding: '7px 12px',
+              backgroundColor: '#0f172a',
+              borderTop: '1px solid rgba(212, 175, 55, 0.25)',
+              fontSize: '11px',
+              color: '#94a3b8'
+            }}>
+              <button
+                type="button"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  setIsCustDropdownOpen(false);
+                  setIsManagePartiesModalOpen(true);
+                }}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  color: '#d4af37',
+                  cursor: 'pointer',
+                  fontWeight: '700',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  padding: '2px 4px'
+                }}
+              >
+                <UserCheck size={12} /> Manage All Parties ({savedCustomers.length})
+              </button>
+              <span>Click party to auto-fill bill</span>
+            </div>
+          </div>,
+          document.body
+        );
+      })()}
+
+      {/* Floating Item Suggestions Autocomplete Dropdown */}
+      {typeof document !== 'undefined' && activeItemDropdownIndex !== null && dropdownPosition && (() => {
+        const currentQuery = (items[activeItemDropdownIndex]?.name || '').trim().toLowerCase();
+        const matches = itemSuggestions.filter(s => {
+          if (!currentQuery) return true;
+          return s.name.toLowerCase().includes(currentQuery);
+        }).slice(0, 20);
+
+        if (matches.length === 0) return null;
+
+        return createPortal(
+          <div
+            ref={dropdownRef}
+            className="item-suggestions-floating-menu"
+            style={{
+              position: 'fixed',
+              top: `${dropdownPosition.top}px`,
+              left: `${dropdownPosition.left}px`,
+              width: `${dropdownPosition.width}px`,
+              maxHeight: '260px',
+              backgroundColor: '#1e293b',
+              border: '1.5px solid #d4af37',
+              borderRadius: '8px',
+              boxShadow: '0 12px 32px rgba(0, 0, 0, 0.7), 0 4px 12px rgba(0, 0, 0, 0.45)',
+              zIndex: 999999,
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+              fontFamily: 'inherit'
+            }}
+          >
+            {/* Dropdown Header */}
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              padding: '6px 12px',
+              backgroundColor: '#0f172a',
+              borderBottom: '1px solid rgba(212, 175, 55, 0.25)',
+              fontSize: '11px',
+              color: '#94a3b8'
+            }}>
+              <span style={{ display: 'flex', alignItems: 'center', gap: '5px', fontWeight: '600' }}>
+                <span style={{ color: '#d4af37' }}>✨ Suggestions ({matches.length})</span>
+                <span>• 🗑️ Delete wrong names</span>
+              </span>
+              <button
+                type="button"
+                onMouseDown={(e) => { e.preventDefault(); setActiveItemDropdownIndex(null); }}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  color: '#94a3b8',
+                  cursor: 'pointer',
+                  fontSize: '11.5px',
+                  fontWeight: '700',
+                  padding: '0 4px'
+                }}
+                title="Close suggestions"
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Suggestions List */}
+            <div style={{ overflowY: 'auto', flex: 1, padding: '4px 0' }}>
+              {matches.map((s, idx) => (
+                <div
+                  key={idx}
+                  className="suggestion-dropdown-item"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                  }}
+                  onClick={() => handleSelectItemSuggestion(activeItemDropdownIndex, s)}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: '7px 12px',
+                    cursor: 'pointer',
+                    borderBottom: idx === matches.length - 1 ? 'none' : '1px solid rgba(255, 255, 255, 0.05)',
+                    transition: 'background-color 0.15s ease'
+                  }}
+                  onMouseEnter={(e) => {
+                    e.currentTarget.style.backgroundColor = 'rgba(212, 175, 55, 0.14)';
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.style.backgroundColor = 'transparent';
+                  }}
+                >
+                  {/* Left: Name and Specs */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', overflow: 'hidden', paddingRight: '8px' }}>
+                    <span style={{
+                      fontSize: '12.5px',
+                      fontWeight: '700',
+                      color: '#f8fafc',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis'
+                    }}>
+                      {s.name}
+                    </span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '11px', color: '#94a3b8' }}>
+                      {s.rate ? <span style={{ color: '#fbbf24', fontWeight: '600' }}>Rate: ₹{formatCurrency(s.rate)}</span> : null}
+                      {s.meter ? <span>Cut: {s.meter}m</span> : null}
+                      {s.hsn ? <span>HSN: {s.hsn}</span> : null}
+                    </div>
+                  </div>
+
+                  {/* Right: Edit & Delete Buttons */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      title={`Edit "${s.name}" (नाम / स्पेलिंग सुधारें)`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditingSuggestion({
+                          originalName: s.name,
+                          name: s.name,
+                          rate: (s.rate !== undefined && s.rate !== null) ? s.rate : '',
+                          meter: s.meter || '6.20',
+                          hsn: s.hsn || '5208',
+                          unit: s.unit || 'Pcs'
+                        });
+                      }}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '3px',
+                        backgroundColor: 'rgba(212, 175, 55, 0.15)',
+                        border: '1px solid rgba(212, 175, 55, 0.45)',
+                        color: '#fbbf24',
+                        borderRadius: '4px',
+                        padding: '4px 7px',
+                        fontSize: '11px',
+                        fontWeight: '700',
+                        cursor: 'pointer',
+                        transition: 'all 0.15s'
+                      }}
+                      onMouseEnter={(e) => {
+                        e.currentTarget.style.backgroundColor = 'rgba(212, 175, 55, 0.35)';
+                        e.currentTarget.style.color = '#ffffff';
+                      }}
+                      onMouseLeave={(e) => {
+                        e.currentTarget.style.backgroundColor = 'rgba(212, 175, 55, 0.15)';
+                        e.currentTarget.style.color = '#fbbf24';
+                      }}
+                    >
+                      <Edit size={12} />
+                      <span>Edit</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      title={`Delete "${s.name}" from suggestions (गलत नाम हटाएं)`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDeleteSuggestion(s.name);
+                      }}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '3px',
+                        backgroundColor: 'rgba(239, 68, 68, 0.15)',
+                        border: '1px solid rgba(239, 68, 68, 0.4)',
+                        color: '#ef4444',
+                        borderRadius: '4px',
+                        padding: '4px 7px',
+                        fontSize: '11px',
+                        fontWeight: '700',
+                        cursor: 'pointer',
+                        transition: 'all 0.15s'
+                      }}
+                      onMouseEnter={(e) => {
+                        e.currentTarget.style.backgroundColor = 'rgba(239, 68, 68, 0.35)';
+                        e.currentTarget.style.color = '#fee2e2';
+                      }}
+                      onMouseLeave={(e) => {
+                        e.currentTarget.style.backgroundColor = 'rgba(239, 68, 68, 0.15)';
+                        e.currentTarget.style.color = '#ef4444';
+                      }}
+                    >
+                      <Trash2 size={12} />
+                      <span>Delete</span>
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Dropdown Footer */}
+            <div style={{
+              padding: '5px 12px',
+              backgroundColor: '#0f172a',
+              borderTop: '1px solid rgba(255, 255, 255, 0.08)',
+              fontSize: '11px',
+              color: '#64748b',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center'
+            }}>
+              <span>Select to fill row • Delete to remove typo</span>
+              <span 
+                onClick={() => {
+                  setActiveItemDropdownIndex(null);
+                  setIsManageNamesModalOpen(true);
+                }}
+                style={{ color: '#d4af37', cursor: 'pointer', textDecoration: 'underline' }}
+              >
+                Manage all ({itemSuggestions.length})
+              </span>
+            </div>
+          </div>,
+          document.body
+        );
+      })()}
+
+      {/* Manage Item Names & Typo Cleanup Modal */}
+      {isManageNamesModalOpen && (
+        <div className="modal-backdrop" style={{
+          position: 'fixed',
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          backgroundColor: 'rgba(0, 0, 0, 0.75)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          zIndex: 999999,
+          padding: '20px'
+        }}>
+          <div className="glass-card" style={{
+            width: '100%',
+            maxWidth: '680px',
+            maxHeight: '85vh',
+            display: 'flex',
+            flexDirection: 'column',
+            backgroundColor: '#0f172a',
+            border: '1.5px solid #d4af37',
+            borderRadius: '10px',
+            overflow: 'hidden',
+            padding: '0'
+          }}>
+            {/* Modal Header */}
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              padding: '16px 20px',
+              borderBottom: '1px solid rgba(212, 175, 55, 0.25)',
+              backgroundColor: '#1e293b'
+            }}>
+              <div>
+                <h3 className="brand-heading text-gold" style={{ margin: 0, fontSize: '1.25rem', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <Sparkles size={18} className="text-amber-500" />
+                  Manage Saved Item Names (नाम सूची प्रबंधन)
+                </h3>
+                <p style={{ margin: '3px 0 0 0', fontSize: '0.8rem', color: '#94a3b8' }}>
+                  गलत या स्पेलिंग मिस्टेक वाले नाम यहां से हमेशा के लिए Delete करें ताकि वे बिल में बार-बार न आएं।
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setIsManageNamesModalOpen(false)}
+                style={{ padding: '4px 8px' }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {/* Modal Body */}
+            <div style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: '12px', flex: 1, overflow: 'hidden' }}>
+              {/* Search & Tabs */}
+              <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
+                <div style={{ position: 'relative', flex: 1, minWidth: '220px' }}>
+                  <Search size={15} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: '#94a3b8' }} />
+                  <input
+                    type="text"
+                    value={manageNamesSearch}
+                    onChange={(e) => setManageNamesSearch(e.target.value)}
+                    placeholder="Search item names / नाम खोजें..."
+                    style={{ paddingLeft: '32px', fontSize: '0.88rem' }}
+                  />
+                  {manageNamesSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setManageNamesSearch('')}
+                      style={{ position: 'absolute', right: '10px', top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+
+                {/* Tabs */}
+                <div style={{ display: 'flex', backgroundColor: '#1e293b', borderRadius: '6px', padding: '3px', border: '1px solid rgba(255, 255, 255, 0.1)' }}>
+                  <button
+                    type="button"
+                    onClick={() => setManageNamesTab('active')}
+                    style={{
+                      border: 'none',
+                      borderRadius: '4px',
+                      padding: '5px 12px',
+                      fontSize: '0.8rem',
+                      fontWeight: manageNamesTab === 'active' ? '700' : '500',
+                      backgroundColor: manageNamesTab === 'active' ? '#d4af37' : 'transparent',
+                      color: manageNamesTab === 'active' ? '#000000' : '#94a3b8',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    Active Names ({itemSuggestions.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setManageNamesTab('deleted')}
+                    style={{
+                      border: 'none',
+                      borderRadius: '4px',
+                      padding: '5px 12px',
+                      fontSize: '0.8rem',
+                      fontWeight: manageNamesTab === 'deleted' ? '700' : '500',
+                      backgroundColor: manageNamesTab === 'deleted' ? '#ef4444' : 'transparent',
+                      color: manageNamesTab === 'deleted' ? '#ffffff' : '#94a3b8',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    Deleted / Hidden ({deletedItemSuggestions.size})
+                  </button>
+                </div>
+              </div>
+
+              {/* Items List */}
+              <div style={{
+                flex: 1,
+                overflowY: 'auto',
+                border: '1px solid rgba(255, 255, 255, 0.08)',
+                borderRadius: '6px',
+                backgroundColor: '#1e293b50',
+                padding: '6px'
+              }}>
+                {manageNamesTab === 'active' ? (
+                  (() => {
+                    const filtered = itemSuggestions.filter(s => 
+                      !manageNamesSearch || s.name.toLowerCase().includes(manageNamesSearch.trim().toLowerCase())
+                    );
+                    if (filtered.length === 0) {
+                      return (
+                        <div style={{ padding: '24px', textAlign: 'center', color: '#94a3b8', fontSize: '0.9rem' }}>
+                          No active item names found matching "{manageNamesSearch}".
+                        </div>
+                      );
+                    }
+                    return (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                        {filtered.map((s, idx) => (
+                          <div
+                            key={idx}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              padding: '8px 12px',
+                              borderRadius: '4px',
+                              backgroundColor: 'rgba(255, 255, 255, 0.03)',
+                              border: '1px solid rgba(255, 255, 255, 0.05)'
+                            }}
+                          >
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                              <span style={{ fontSize: '0.9rem', fontWeight: '600', color: '#f8fafc' }}>
+                                {s.name}
+                              </span>
+                              <div style={{ display: 'flex', gap: '8px', fontSize: '0.75rem', color: '#94a3b8' }}>
+                                {s.rate ? <span style={{ color: '#fbbf24' }}>Rate: ₹{formatCurrency(s.rate)}</span> : null}
+                                {s.meter ? <span>Cut: {s.meter}m</span> : null}
+                                {s.hsn ? <span>HSN: {s.hsn}</span> : null}
+                              </div>
+                            </div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => setEditingSuggestion({
+                                  originalName: s.name,
+                                  name: s.name,
+                                  rate: (s.rate !== undefined && s.rate !== null) ? s.rate : '',
+                                  meter: s.meter || '6.20',
+                                  hsn: s.hsn || '5208',
+                                  unit: s.unit || 'Pcs'
+                                })}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  backgroundColor: 'rgba(212, 175, 55, 0.18)',
+                                  border: '1px solid rgba(212, 175, 55, 0.45)',
+                                  color: '#fbbf24',
+                                  padding: '4px 10px',
+                                  fontSize: '0.78rem',
+                                  fontWeight: '700'
+                                }}
+                              >
+                                <Edit size={13} /> Edit
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => handleDeleteSuggestion(s.name)}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  backgroundColor: 'rgba(239, 68, 68, 0.18)',
+                                  border: '1px solid rgba(239, 68, 68, 0.45)',
+                                  color: '#ef4444',
+                                  padding: '4px 10px',
+                                  fontSize: '0.78rem',
+                                  fontWeight: '700'
+                                }}
+                              >
+                                <Trash2 size={13} /> Delete
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })()
+                ) : (
+                  (() => {
+                    const deletedArray = Array.from(deletedItemSuggestions).filter(s =>
+                      !manageNamesSearch || s.toLowerCase().includes(manageNamesSearch.trim().toLowerCase())
+                    );
+                    if (deletedArray.length === 0) {
+                      return (
+                        <div style={{ padding: '24px', textAlign: 'center', color: '#94a3b8', fontSize: '0.9rem' }}>
+                          No deleted items. When you delete a wrong name, it appears here and you can restore it if needed.
+                        </div>
+                      );
+                    }
+                    return (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                        {deletedArray.map((deletedKey, idx) => (
+                          <div
+                            key={idx}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              padding: '8px 12px',
+                              borderRadius: '4px',
+                              backgroundColor: 'rgba(239, 68, 68, 0.05)',
+                              border: '1px solid rgba(239, 68, 68, 0.2)'
+                            }}
+                          >
+                            <span style={{ fontSize: '0.9rem', color: '#cbd5e1', textDecoration: 'line-through' }}>
+                              {deletedKey}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => handleRestoreSuggestion(deletedKey)}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '4px',
+                                backgroundColor: 'rgba(16, 185, 129, 0.18)',
+                                border: '1px solid rgba(16, 185, 129, 0.45)',
+                                color: '#10b981',
+                                padding: '4px 10px',
+                                fontSize: '0.78rem',
+                                fontWeight: '700'
+                              }}
+                            >
+                              <RotateCcw size={13} /> Restore (वापस लाएं)
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })()
+                )}
+              </div>
+            </div>
+
+            {/* Modal Footer */}
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              padding: '12px 20px',
+              borderTop: '1px solid rgba(255, 255, 255, 0.08)',
+              backgroundColor: '#1e293b',
+              fontSize: '0.8rem',
+              color: '#94a3b8'
+            }}>
+              <span>
+                💡 All deletions are saved permanently in the database and will not appear in bills.
+              </span>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => setIsManageNamesModalOpen(false)}
+              >
+                Done / बंद करें
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Item Suggestion Modal (स्पेलिंग या नाम सुधारें) */}
+      {editingSuggestion && (
+        <div className="modal-backdrop" style={{
+          position: 'fixed',
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          backgroundColor: 'rgba(0, 0, 0, 0.8)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          zIndex: 9999999,
+          padding: '20px'
+        }}>
+          <div className="glass-card" style={{
+            width: '100%',
+            maxWidth: '540px',
+            backgroundColor: '#0f172a',
+            border: '2px solid #d4af37',
+            borderRadius: '10px',
+            overflow: 'hidden',
+            padding: '0',
+            boxShadow: '0 20px 40px rgba(0,0,0,0.8)'
+          }}>
+            {/* Header */}
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              padding: '14px 18px',
+              backgroundColor: '#1e293b',
+              borderBottom: '1px solid rgba(212, 175, 55, 0.3)'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <Edit size={18} className="text-amber-500" />
+                <h3 className="brand-heading text-gold" style={{ margin: 0, fontSize: '1.15rem' }}>
+                  Edit Item Name / नाम सुधारें
+                </h3>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setEditingSuggestion(null)}
+                style={{ padding: '3px 8px' }}
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            {/* Form */}
+            <form onSubmit={handleSaveEditedSuggestion} style={{ padding: '18px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              <div>
+                <label style={{ display: 'block', marginBottom: '5px', fontSize: '0.85rem', color: '#94a3b8' }}>
+                  Original Name (पुराना नाम):
+                </label>
+                <div style={{ padding: '8px 12px', backgroundColor: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.25)', borderRadius: '6px', color: '#fca5a5', fontSize: '0.9rem' }}>
+                  {editingSuggestion.originalName}
+                </div>
+              </div>
+
+              <div>
+                <label style={{ display: 'block', marginBottom: '5px', fontSize: '0.85rem', color: '#fbbf24', fontWeight: '600' }}>
+                  Corrected Item Name / सही नाम (स्पेलिंग सही करें): *
+                </label>
+                <input
+                  type="text"
+                  value={editingSuggestion.name}
+                  onChange={(e) => setEditingSuggestion({ ...editingSuggestion, name: e.target.value })}
+                  placeholder="Enter corrected item name..."
+                  required
+                  autoFocus
+                  style={{
+                    padding: '10px 12px',
+                    fontSize: '0.95rem',
+                    backgroundColor: '#1e293b',
+                    borderColor: '#d4af37',
+                    fontWeight: '600',
+                    color: '#f8fafc'
+                  }}
+                />
+              </div>
+
+              <div className="grid-3" style={{ gap: '10px' }}>
+                <div>
+                  <label style={{ display: 'block', marginBottom: '5px', fontSize: '0.8rem', color: '#94a3b8' }}>
+                    Meter (कट/मीटर):
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={editingSuggestion.meter}
+                    onChange={(e) => setEditingSuggestion({ ...editingSuggestion, meter: e.target.value })}
+                    placeholder="6.20"
+                    style={{ padding: '8px 10px', fontSize: '0.85rem', textAlign: 'center' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', marginBottom: '5px', fontSize: '0.8rem', color: '#94a3b8' }}>
+                    Default Rate (₹):
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={editingSuggestion.rate}
+                    onChange={(e) => setEditingSuggestion({ ...editingSuggestion, rate: e.target.value })}
+                    placeholder="Rate"
+                    style={{ padding: '8px 10px', fontSize: '0.85rem', textAlign: 'right' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', marginBottom: '5px', fontSize: '0.8rem', color: '#94a3b8' }}>
+                    HSN Code:
+                  </label>
+                  <input
+                    type="text"
+                    value={editingSuggestion.hsn}
+                    onChange={(e) => setEditingSuggestion({ ...editingSuggestion, hsn: e.target.value })}
+                    placeholder="5208"
+                    style={{ padding: '8px 10px', fontSize: '0.85rem', textAlign: 'center' }}
+                  />
+                </div>
+              </div>
+
+              <p style={{ margin: 0, fontSize: '0.78rem', color: '#64748b' }}>
+                💡 <em>Save karne par purana galat naam suggestions se hat jayega aur naya sahi naam save ho jayega.</em>
+              </p>
+
+              {/* Actions */}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '6px' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setEditingSuggestion(null)}
+                >
+                  Cancel / रद्द करें
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary btn-sm"
+                  style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
+                >
+                  <Check size={14} /> Save & Correct / सेव करें
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Manage Parties & Addresses Modal (ग्राहक व पार्टी पते प्रबंधन) */}
+      {isManagePartiesModalOpen && (
+        <div className="modal-backdrop" style={{
+          position: 'fixed',
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          backgroundColor: 'rgba(0, 0, 0, 0.82)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          zIndex: 999999,
+          padding: '20px'
+        }}>
+          <div className="glass-card" style={{
+            width: '100%',
+            maxWidth: '780px',
+            maxHeight: '90vh',
+            display: 'flex',
+            flexDirection: 'column',
+            backgroundColor: '#0f172a',
+            border: '2px solid #d4af37',
+            borderRadius: '10px',
+            overflow: 'hidden',
+            padding: '0',
+            boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.9)'
+          }}>
+            {/* Modal Header */}
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              padding: '14px 20px',
+              backgroundColor: '#1e293b',
+              borderBottom: '1px solid rgba(212, 175, 55, 0.3)'
+            }}>
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <UserCheck size={20} className="text-amber-400" />
+                  <h3 className="brand-heading text-gold" style={{ margin: 0, fontSize: '1.2rem' }}>
+                    Manage Parties & Addresses (ग्राहक व पार्टी पते)
+                  </h3>
+                </div>
+                <p style={{ margin: '3px 0 0 0', fontSize: '0.78rem', color: '#94a3b8' }}>
+                  एक ही नाम के अलग-अलग पते (Branches/Godown), नए पते जोड़ें, पुराने बदलें या हटाएं
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setIsManagePartiesModalOpen(false)}
+                style={{ padding: '4px 8px' }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {/* Modal Subheader Controls */}
+            <div style={{
+              padding: '14px 20px',
+              borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '12px',
+              backgroundColor: 'rgba(30, 41, 59, 0.4)'
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
+                <div style={{ position: 'relative', flex: 1, minWidth: '220px' }}>
+                  <Search size={15} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: '#64748b' }} />
+                  <input
+                    type="text"
+                    value={managePartiesSearch}
+                    onChange={(e) => setManagePartiesSearch(e.target.value)}
+                    placeholder="Search party by name, address or phone..."
+                    style={{
+                      width: '100%',
+                      padding: '7px 10px 7px 32px',
+                      fontSize: '0.85rem',
+                      backgroundColor: '#1e293b',
+                      border: '1px solid rgba(255, 255, 255, 0.15)',
+                      borderRadius: '6px',
+                      color: '#f8fafc'
+                    }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => setPartyModalData({
+                    isEdit: false,
+                    customerName: customerName || '',
+                    customerAddress: '',
+                    customerPhone: '',
+                    customerEmail: '',
+                    customerGSTIN: '',
+                    branchTag: ''
+                  })}
+                  style={{ display: 'flex', alignItems: 'center', gap: '5px', padding: '7px 14px' }}
+                >
+                  <Plus size={15} /> + Add New Party / Address (नया पार्टी व पता)
+                </button>
+              </div>
+
+              {/* Tabs */}
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <button
+                  type="button"
+                  onClick={() => setManagePartiesTab('active')}
+                  style={{
+                    backgroundColor: managePartiesTab === 'active' ? '#d4af37' : '#1e293b',
+                    color: managePartiesTab === 'active' ? '#0f172a' : '#cbd5e1',
+                    border: '1px solid ' + (managePartiesTab === 'active' ? '#d4af37' : 'rgba(255, 255, 255, 0.1)'),
+                    borderRadius: '6px',
+                    padding: '5px 12px',
+                    fontSize: '0.8rem',
+                    fontWeight: '700',
+                    cursor: 'pointer'
+                  }}
+                >
+                  Active Parties & Addresses ({savedCustomers.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setManagePartiesTab('deleted')}
+                  style={{
+                    backgroundColor: managePartiesTab === 'deleted' ? '#ef4444' : '#1e293b',
+                    color: managePartiesTab === 'deleted' ? '#ffffff' : '#cbd5e1',
+                    border: '1px solid ' + (managePartiesTab === 'deleted' ? '#ef4444' : 'rgba(255, 255, 255, 0.1)'),
+                    borderRadius: '6px',
+                    padding: '5px 12px',
+                    fontSize: '0.8rem',
+                    fontWeight: '700',
+                    cursor: 'pointer'
+                  }}
+                >
+                  Deleted / Hidden ({deletedCustomerProfiles.size})
+                </button>
+              </div>
+            </div>
+
+            {/* Modal Body / Parties List */}
+            <div style={{ overflowY: 'auto', flex: 1, padding: '16px 20px', maxHeight: '55vh' }}>
+              {managePartiesTab === 'active' ? (
+                (() => {
+                  const filtered = savedCustomers.filter(c => {
+                    if (!managePartiesSearch) return true;
+                    const q = managePartiesSearch.trim().toLowerCase();
+                    return (
+                      (c.customerName && c.customerName.toLowerCase().includes(q)) ||
+                      (c.customerAddress && c.customerAddress.toLowerCase().includes(q)) ||
+                      (c.customerPhone && c.customerPhone.includes(q)) ||
+                      (c.customerGSTIN && c.customerGSTIN.toLowerCase().includes(q))
+                    );
+                  });
+
+                  if (filtered.length === 0) {
+                    return (
+                      <div style={{ padding: '36px 16px', textAlign: 'center', color: '#94a3b8' }}>
+                        <p style={{ margin: 0, fontSize: '0.95rem' }}>No parties found matching "{managePartiesSearch}".</p>
+                        <p style={{ margin: '6px 0 0 0', fontSize: '0.8rem', color: '#64748b' }}>
+                          Click "+ Add New Party / Address" above to create one.
+                        </p>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                      {filtered.map((c, idx) => {
+                        const sameNameMatches = savedCustomers.filter(other =>
+                          other.customerName && c.customerName && other.customerName.trim().toLowerCase() === c.customerName.trim().toLowerCase()
+                        );
+                        const isMultiple = sameNameMatches.length > 1;
+
+                        return (
+                          <div
+                            key={c.id || idx}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              padding: '12px 14px',
+                              borderRadius: '6px',
+                              backgroundColor: '#1e293b',
+                              border: isMultiple ? '1px solid rgba(245, 158, 11, 0.4)' : '1px solid rgba(255, 255, 255, 0.08)',
+                              gap: '12px'
+                            }}
+                          >
+                            {/* Party Info Left */}
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', flex: 1, minWidth: 0 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                <span style={{ fontSize: '0.95rem', fontWeight: '700', color: '#f8fafc' }}>
+                                  {c.customerName || 'Unnamed Party'}
+                                </span>
+                                {isMultiple && (
+                                  <span style={{
+                                    fontSize: '0.7rem',
+                                    backgroundColor: 'rgba(245, 158, 11, 0.2)',
+                                    color: '#fbbf24',
+                                    border: '1px solid rgba(245, 158, 11, 0.4)',
+                                    borderRadius: '4px',
+                                    padding: '1px 6px',
+                                    fontWeight: '600'
+                                  }}>
+                                    ⚡ Multiple Addresses / Branches
+                                  </span>
+                                )}
+                                {c.branchTag && (
+                                  <span style={{
+                                    fontSize: '0.7rem',
+                                    backgroundColor: 'rgba(56, 189, 248, 0.15)',
+                                    color: '#38bdf8',
+                                    border: '1px solid rgba(56, 189, 248, 0.35)',
+                                    borderRadius: '4px',
+                                    padding: '1px 6px'
+                                  }}>
+                                    {c.branchTag}
+                                  </span>
+                                )}
+                              </div>
+
+                              {/* Address */}
+                              <div style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '5px',
+                                fontSize: '0.85rem',
+                                color: c.customerAddress ? '#fbbf24' : '#64748b',
+                                backgroundColor: 'rgba(0, 0, 0, 0.25)',
+                                padding: '4px 8px',
+                                borderRadius: '4px'
+                              }}>
+                                <MapPin size={13} style={{ flexShrink: 0, color: c.customerAddress ? '#fbbf24' : '#64748b' }} />
+                                <span style={{ wordBreak: 'break-word' }}>
+                                  {c.customerAddress || 'No address specified (पता नहीं दिया गया)'}
+                                </span>
+                              </div>
+
+                              {/* Phone, GSTIN, Email */}
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '14px', fontSize: '0.8rem', color: '#94a3b8', flexWrap: 'wrap' }}>
+                                {c.customerPhone && (
+                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                    <Phone size={12} className="text-cyan-400" /> {c.customerPhone}
+                                  </span>
+                                )}
+                                {c.customerGSTIN && (
+                                  <span style={{ color: '#a78bfa', fontWeight: '600' }}>
+                                    GSTIN: {c.customerGSTIN}
+                                  </span>
+                                )}
+                                {c.customerEmail && (
+                                  <span style={{ color: '#64748b' }}>
+                                    ✉️ {c.customerEmail}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            {/* Actions Right */}
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => {
+                                  handleSelectSavedCustomer(c);
+                                  setIsManagePartiesModalOpen(false);
+                                }}
+                                style={{
+                                  backgroundColor: 'rgba(16, 185, 129, 0.2)',
+                                  border: '1px solid rgba(16, 185, 129, 0.5)',
+                                  color: '#10b981',
+                                  padding: '5px 10px',
+                                  fontSize: '0.78rem',
+                                  fontWeight: '700',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '4px'
+                                }}
+                                title="Fill this customer & address into current bill"
+                              >
+                                <Check size={13} /> Use in Bill
+                              </button>
+
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => {
+                                  setPartyModalData({
+                                    isEdit: true,
+                                    originalKey: c.key,
+                                    id: c.id,
+                                    customerName: c.customerName,
+                                    customerAddress: c.customerAddress,
+                                    customerPhone: c.customerPhone,
+                                    customerEmail: c.customerEmail,
+                                    customerGSTIN: c.customerGSTIN,
+                                    branchTag: c.branchTag || ''
+                                  });
+                                }}
+                                style={{
+                                  backgroundColor: 'rgba(212, 175, 55, 0.15)',
+                                  border: '1px solid rgba(212, 175, 55, 0.45)',
+                                  color: '#fbbf24',
+                                  padding: '5px 10px',
+                                  fontSize: '0.78rem',
+                                  fontWeight: '700',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '4px'
+                                }}
+                                title="Edit this party name, address or details"
+                              >
+                                <Edit size={13} /> Edit (बदलें)
+                              </button>
+
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => handleDeleteCustomerProfile(c)}
+                                style={{
+                                  backgroundColor: 'rgba(239, 68, 68, 0.15)',
+                                  border: '1px solid rgba(239, 68, 68, 0.4)',
+                                  color: '#ef4444',
+                                  padding: '5px 9px',
+                                  fontSize: '0.78rem',
+                                  fontWeight: '700',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '4px'
+                                }}
+                                title="Delete this address / profile from saved suggestions"
+                              >
+                                <Trash2 size={13} /> Delete
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()
+              ) : (
+                (() => {
+                  const deletedArray = Array.from(deletedCustomerProfiles).filter(k =>
+                    !managePartiesSearch || k.toLowerCase().includes(managePartiesSearch.trim().toLowerCase())
+                  );
+
+                  if (deletedArray.length === 0) {
+                    return (
+                      <div style={{ padding: '36px 16px', textAlign: 'center', color: '#94a3b8', fontSize: '0.9rem' }}>
+                        No deleted party profiles. When you delete a wrong name or obsolete address, it appears here and you can restore it anytime.
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      {deletedArray.map((deletedKey, idx) => (
+                        <div
+                          key={idx}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            padding: '10px 14px',
+                            borderRadius: '6px',
+                            backgroundColor: 'rgba(239, 68, 68, 0.06)',
+                            border: '1px solid rgba(239, 68, 68, 0.25)',
+                            gap: '12px'
+                          }}
+                        >
+                          <span style={{ fontSize: '0.85rem', color: '#cbd5e1', textDecoration: 'line-through', wordBreak: 'break-all' }}>
+                            {deletedKey.replace(':::', ' | ')}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => handleRestoreCustomerProfile(deletedKey)}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              backgroundColor: 'rgba(16, 185, 129, 0.18)',
+                              border: '1px solid rgba(16, 185, 129, 0.45)',
+                              color: '#10b981',
+                              padding: '5px 12px',
+                              fontSize: '0.78rem',
+                              fontWeight: '700',
+                              flexShrink: 0
+                            }}
+                          >
+                            <RotateCcw size={13} /> Restore (वापस लाएं)
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()
+              )}
+            </div>
+
+            {/* Modal Footer */}
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              padding: '12px 20px',
+              borderTop: '1px solid rgba(255, 255, 255, 0.08)',
+              backgroundColor: '#1e293b',
+              fontSize: '0.8rem',
+              color: '#94a3b8'
+            }}>
+              <span>
+                💡 All edits, additions, and deletions are saved permanently in the database.
+              </span>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => setIsManagePartiesModalOpen(false)}
+              >
+                Done / बंद करें
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Add / Edit Customer Party & Address Modal (नया पार्टी व पता जोड़ें या सुधारें) */}
+      {partyModalData && (
+        <div className="modal-backdrop" style={{
+          position: 'fixed',
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          backgroundColor: 'rgba(0, 0, 0, 0.85)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          zIndex: 9999999,
+          padding: '20px'
+        }}>
+          <div className="glass-card" style={{
+            width: '100%',
+            maxWidth: '560px',
+            backgroundColor: '#0f172a',
+            border: '2px solid #d4af37',
+            borderRadius: '10px',
+            overflow: 'hidden',
+            padding: '0',
+            boxShadow: '0 25px 50px rgba(0,0,0,0.9)'
+          }}>
+            {/* Header */}
+            <div style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              padding: '14px 18px',
+              backgroundColor: '#1e293b',
+              borderBottom: '1px solid rgba(212, 175, 55, 0.3)'
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                {partyModalData.isEdit ? (
+                  <Edit size={18} className="text-amber-500" />
+                ) : (
+                  <Plus size={18} className="text-emerald-500" />
+                )}
+                <h3 className="brand-heading text-gold" style={{ margin: 0, fontSize: '1.15rem' }}>
+                  {partyModalData.isEdit ? 'Edit Party & Address (पार्टी व पता बदलें)' : 'Add New Party & Address (नया पार्टी व पता)'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setPartyModalData(null)}
+                style={{ padding: '3px 8px' }}
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            {/* Form */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSaveCustomerProfile(partyModalData);
+              }}
+              style={{ padding: '18px', display: 'flex', flexDirection: 'column', gap: '14px' }}
+            >
+              <div style={{
+                padding: '8px 12px',
+                backgroundColor: 'rgba(212, 175, 55, 0.1)',
+                border: '1px solid rgba(212, 175, 55, 0.25)',
+                borderRadius: '6px',
+                fontSize: '0.8rem',
+                color: '#fbbf24',
+                lineHeight: '1.4'
+              }}>
+                💡 <strong>Same name के अलग-अलग पते (Branches/Godown):</strong> यदि ग्राहक/पार्टी का पता बदल गया है या एक ही पार्टी के कई गोदाम/ब्रांच हैं, तो यहाँ नया पता जोड़ें या पुराना पता सुधारें।
+              </div>
+
+              {/* Party Name */}
+              <div>
+                <label style={{ display: 'block', marginBottom: '5px', fontSize: '0.85rem', color: '#fbbf24', fontWeight: '600' }}>
+                  Party / Customer Name (ग्राहक/पार्टी का नाम): *
+                </label>
+                <input
+                  type="text"
+                  value={partyModalData.customerName || ''}
+                  onChange={(e) => setPartyModalData({ ...partyModalData, customerName: e.target.value })}
+                  placeholder="e.g. MOOLCHAND MILL PVT. LTD."
+                  required
+                  autoFocus
+                  style={{
+                    padding: '9px 12px',
+                    fontSize: '0.95rem',
+                    backgroundColor: '#1e293b',
+                    borderColor: '#d4af37',
+                    fontWeight: '600',
+                    color: '#f8fafc',
+                    width: '100%',
+                    borderRadius: '6px'
+                  }}
+                />
+              </div>
+
+              {/* Billing Address */}
+              <div>
+                <label style={{ display: 'block', marginBottom: '5px', fontSize: '0.85rem', color: '#fbbf24', fontWeight: '600' }}>
+                  Billing Address / Location (बिलिंग पता / लोकेशन): *
+                </label>
+                <textarea
+                  rows="3"
+                  value={partyModalData.customerAddress || ''}
+                  onChange={(e) => setPartyModalData({ ...partyModalData, customerAddress: e.target.value })}
+                  placeholder="e.g. Hadapsar Warehouse, Surat Bypass, Pune - 411028"
+                  required
+                  style={{
+                    padding: '8px 12px',
+                    fontSize: '0.9rem',
+                    backgroundColor: '#1e293b',
+                    border: '1px solid rgba(255, 255, 255, 0.15)',
+                    color: '#f8fafc',
+                    width: '100%',
+                    borderRadius: '6px',
+                    resize: 'vertical',
+                    fontFamily: 'inherit'
+                  }}
+                />
+              </div>
+
+              {/* Phone & GSTIN Grid */}
+              <div className="grid-2" style={{ gap: '10px' }}>
+                <div>
+                  <label style={{ display: 'block', marginBottom: '5px', fontSize: '0.8rem', color: '#94a3b8' }}>
+                    Phone / Mobile Number:
+                  </label>
+                  <input
+                    type="text"
+                    value={partyModalData.customerPhone || ''}
+                    onChange={(e) => setPartyModalData({ ...partyModalData, customerPhone: e.target.value })}
+                    placeholder="+91 98765 43210"
+                    style={{ padding: '8px 10px', fontSize: '0.85rem', width: '100%', borderRadius: '6px' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', marginBottom: '5px', fontSize: '0.8rem', color: '#94a3b8' }}>
+                    Customer GSTIN:
+                  </label>
+                  <input
+                    type="text"
+                    value={partyModalData.customerGSTIN || ''}
+                    onChange={(e) => setPartyModalData({ ...partyModalData, customerGSTIN: e.target.value.toUpperCase() })}
+                    placeholder="27AANCM3785C1Z7"
+                    style={{ padding: '8px 10px', fontSize: '0.85rem', textTransform: 'uppercase', width: '100%', borderRadius: '6px' }}
+                  />
+                </div>
+              </div>
+
+              {/* Email & Branch Tag Grid */}
+              <div className="grid-2" style={{ gap: '10px' }}>
+                <div>
+                  <label style={{ display: 'block', marginBottom: '5px', fontSize: '0.8rem', color: '#94a3b8' }}>
+                    Email Address:
+                  </label>
+                  <input
+                    type="email"
+                    value={partyModalData.customerEmail || ''}
+                    onChange={(e) => setPartyModalData({ ...partyModalData, customerEmail: e.target.value })}
+                    placeholder="party@email.com"
+                    style={{ padding: '8px 10px', fontSize: '0.85rem', width: '100%', borderRadius: '6px' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', marginBottom: '5px', fontSize: '0.8rem', color: '#94a3b8' }}>
+                    Branch / Location Tag (optional):
+                  </label>
+                  <input
+                    type="text"
+                    value={partyModalData.branchTag || ''}
+                    onChange={(e) => setPartyModalData({ ...partyModalData, branchTag: e.target.value })}
+                    placeholder="e.g. Pune Warehouse / Surat Branch"
+                    style={{ padding: '8px 10px', fontSize: '0.85rem', width: '100%', borderRadius: '6px' }}
+                  />
+                </div>
+              </div>
+
+              {/* Actions */}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '8px' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setPartyModalData(null)}
+                >
+                  Cancel / रद्द करें
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary btn-sm"
+                  style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
+                >
+                  <Check size={14} /> {partyModalData.isEdit ? 'Save & Update / सुरक्षित करें' : 'Add Party / सुरक्षित करें'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }

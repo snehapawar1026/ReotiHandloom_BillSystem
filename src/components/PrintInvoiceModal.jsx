@@ -4,6 +4,27 @@ import { jsPDF } from 'jspdf';
 import html2canvas from 'html2canvas';
 import { formatCurrency, priceToWords } from '../utils';
 
+// Global safe patch: Prevents html2canvas crashing when rendering 0-dimension canvas patterns
+if (typeof window !== 'undefined' && window.CanvasRenderingContext2D) {
+  const origCreatePattern = window.CanvasRenderingContext2D.prototype.createPattern;
+  if (!window.CanvasRenderingContext2D.prototype.__safePatternPatched) {
+    window.CanvasRenderingContext2D.prototype.createPattern = function (image, repetition) {
+      if (!image || image.width === 0 || image.height === 0) {
+        try {
+          const fallbackCanvas = document.createElement('canvas');
+          fallbackCanvas.width = 1;
+          fallbackCanvas.height = 1;
+          return origCreatePattern.call(this, fallbackCanvas, repetition || 'repeat');
+        } catch {
+          return null;
+        }
+      }
+      return origCreatePattern.call(this, image, repetition);
+    };
+    window.CanvasRenderingContext2D.prototype.__safePatternPatched = true;
+  }
+}
+
 const formatDateToDDMMYYYY = (dateStr) => {
   if (!dateStr) return '';
   const regex = /^\d{4}-\d{2}-\d{2}$/;
@@ -19,6 +40,8 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
   const [previewTab, setPreviewTab] = useState('all'); // 'all' | 'front' | 'back'
   const [backTheme, setBackTheme] = useState('merged_heritage'); // 'merged_heritage' | 'ahilyabai_sketch' | 'pit_loom' | 'weaving_loom'
   const [showPdfDropdown, setShowPdfDropdown] = useState(false); // PDF download options dropdown
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [downloadProgressText, setDownloadProgressText] = useState('');
 
   useEffect(() => {
     if (isOpen) {
@@ -51,16 +74,25 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
   );
   const isCreditNote = invoice.isCreditNote || (invoice.invoiceNo && invoice.invoiceNo.includes('CN')) || invoice.storeMode === 'reoti_cn';
   const isPurchaseNote = invoice.isPurchaseNote || (invoice.invoiceNo && invoice.invoiceNo.includes('PN')) || invoice.storeMode === 'ambekar_pn';
-  const isAmbekarInvoice = (invoice.invoiceNo && invoice.invoiceNo.startsWith('AH-')) || 
-                           invoice.storeMode === 'ambekar' || invoice.storeMode === 'ambekar_pn';
+  const isAmbekarInvoice = (invoice.invoiceNo && (invoice.invoiceNo.startsWith('AH-') || invoice.invoiceNo.startsWith('AHR-'))) || 
+                           invoice.storeMode === 'ambekar' || invoice.storeMode === 'ambekar_pn' || invoice.storeMode === 'ambekar_retail';
+  const isReotiRetail = invoice.storeMode === 'reoti_retail' || (!hasGST && !isAmbekarInvoice && !isCreditNote && !isPurchaseNote);
 
-  const effectiveHasGST = !isAmbekarInvoice && (hasGST || isCreditNote || (invoice.invoiceNo && invoice.invoiceNo.startsWith('RH-')));
+  const effectiveHasGST = !isAmbekarInvoice && !isReotiRetail && (hasGST || isCreditNote || (invoice.invoiceNo && invoice.invoiceNo.startsWith('RH-')));
 
   const activeShopName = invoice.shopName || (isAmbekarInvoice ? 'Ambekar Handloom House' : (settings.shopName || 'Reoti Handloom'));
   const activeLogo = invoice.shopLogo || (isAmbekarInvoice ? '/logo_ambekar.jpg' : '/logo.jpg');
   const acHolderName = settings.accountHolderName || 
                        invoice.accountHolderName || 
                        (isAmbekarInvoice ? 'Shivam Ambekar' : 'Reoti Handloom');
+
+  const formatShopPhone = (phone) => {
+    if (!phone) return '+91 9617444445';
+    const trimmed = String(phone).trim();
+    if (trimmed.startsWith('+')) return trimmed;
+    if (trimmed.startsWith('91')) return `+${trimmed}`;
+    return `+91 ${trimmed}`;
+  };
 
   const cgstVal = effectiveHasGST ? (invoice.totalCGST !== undefined && invoice.totalCGST !== null ? invoice.totalCGST : (isInterState ? 0 : parseFloat((taxableValue * 0.025).toFixed(2)))) : 0;
   const sgstVal = effectiveHasGST ? (invoice.totalSGST !== undefined && invoice.totalSGST !== null ? invoice.totalSGST : (isInterState ? 0 : parseFloat((taxableValue * 0.025).toFixed(2)))) : 0;
@@ -101,16 +133,44 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
 
   const handlePrint = (mode = printMode) => {
     setPrintMode(mode);
+    if (mode === 'duplex_2sided') {
+      setPreviewTab('all');
+    } else if (mode === 'invoice_only') {
+      setPreviewTab('front');
+    } else if (mode === 'heritage_only') {
+      setPreviewTab('back');
+    }
+    // Give browser brief time to ensure clean layout mount
     setTimeout(() => {
       window.print();
-    }, 150);
+    }, 250);
   };
 
   const handleDownloadPDF = async (pages = 'both') => {
+    if (isDownloading) return;
+    setIsDownloading(true);
+    setDownloadProgressText('Generating PDF...');
+
+    const scrollContainer = document.querySelector('.print-invoice-scroll-container');
+    const prevScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
+    const prevScrollLeft = scrollContainer ? scrollContainer.scrollLeft : 0;
+    const prevWinY = window.scrollY || 0;
+    const prevWinX = window.scrollX || 0;
+
     try {
       const frontEl = document.getElementById('printable-invoice');
       const backEl = document.getElementById('printable-invoice-back');
       if (!frontEl && !backEl) return;
+
+      // Scroll container and window to 0,0 so top header is never cropped
+      if (scrollContainer) {
+        scrollContainer.scrollTop = 0;
+        scrollContainer.scrollLeft = 0;
+      }
+      window.scrollTo(0, 0);
+
+      // Brief pause to allow paint at scroll 0
+      await new Promise((r) => setTimeout(r, 80));
 
       const pdf = new jsPDF({
         orientation: 'portrait',
@@ -122,37 +182,62 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
       const includeFront = pages === 'both' || pages === 'front';
       const includeBack = (pages === 'both' || pages === 'back') && backEl;
 
-      // Use actual viewport width so layout matches screen exactly (no text wrapping/reflow)
-      const actualViewportWidth = document.documentElement.clientWidth || window.innerWidth || 1440;
-
       const captureOptions = {
         scale: 2.5,
         useCORS: true,
         allowTaint: true,
-        backgroundColor: '#ffffff',
+        backgroundColor: '#fdfaf2',
         logging: false,
         imageTimeout: 15000,
-        windowWidth: actualViewportWidth,
-        windowHeight: document.documentElement.clientHeight || window.innerHeight || 900,
+        scrollX: 0,
+        scrollY: 0,
+        x: 0,
+        y: 0,
+        windowWidth: 1200,
       };
 
       let pageCount = 0;
+      const pageW = 210;
+      const pageH = 297;
 
       // 1. Capture Front Page (Bill)
       if (includeFront && frontEl) {
         const origFrontDisplay = frontEl.style.display;
         if (origFrontDisplay === 'none') frontEl.style.display = 'flex';
 
-        await new Promise((r) => setTimeout(r, 120));
+        await new Promise((r) => setTimeout(r, 100));
 
         const canvasFront = await html2canvas(frontEl, captureOptions);
         if (origFrontDisplay === 'none') frontEl.style.display = origFrontDisplay;
 
-        const imgData = canvasFront.toDataURL('image/jpeg', 0.97);
-        // Maintain correct aspect ratio — fit to A4 width, let height follow
-        const pdfW = 210;
-        const pdfH = pdfW * (canvasFront.height / canvasFront.width);
-        pdf.addImage(imgData, 'JPEG', 0, 0, pdfW, pdfH, undefined, 'FAST');
+        const imgData = canvasFront.toDataURL('image/jpeg', 0.98);
+        const imgRatio = canvasFront.height / canvasFront.width;
+        let pdfW = pageW;
+        let pdfH = pdfW * imgRatio;
+
+        if (pdfH <= pageH) {
+          // Fits inside 1 standard A4 page
+          pdf.addImage(imgData, 'JPEG', 0, 0, pdfW, pdfH, undefined, 'FAST');
+        } else if (pdfH <= 335) {
+          // Slightly taller than 297mm (e.g. 10-12 items with bank details):
+          // Proportionally scale down by height to fit exactly on 1 page!
+          const scale = pageH / pdfH;
+          const scaledW = pdfW * scale;
+          const offsetX = (pageW - scaledW) / 2;
+          pdf.addImage(imgData, 'JPEG', offsetX, 0, scaledW, pageH, undefined, 'FAST');
+        } else {
+          // Multi-page invoice
+          let remainingH = pdfH;
+          let currentY = 0;
+          while (remainingH > 0) {
+            pdf.addImage(imgData, 'JPEG', 0, -currentY, pdfW, pdfH, undefined, 'FAST');
+            remainingH -= pageH;
+            currentY += pageH;
+            if (remainingH > 0) {
+              pdf.addPage('a4', 'portrait');
+            }
+          }
+        }
         pageCount++;
       }
 
@@ -165,7 +250,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
         if (origBackDisplay === 'none') backEl.style.display = 'flex';
         if (parentEl && origParentDisplay === 'none') parentEl.style.display = 'block';
 
-        await new Promise((r) => setTimeout(r, 120));
+        await new Promise((r) => setTimeout(r, 100));
 
         const canvasBack = await html2canvas(backEl, captureOptions);
         if (origBackDisplay === 'none') backEl.style.display = origBackDisplay;
@@ -174,30 +259,64 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
         if (pageCount > 0) {
           pdf.addPage('a4', 'portrait');
         }
-        const imgData = canvasBack.toDataURL('image/jpeg', 0.97);
-        const pdfW = 210;
-        const pdfH = pdfW * (canvasBack.height / canvasBack.width);
-        pdf.addImage(imgData, 'JPEG', 0, 0, pdfW, pdfH, undefined, 'FAST');
+        const imgData = canvasBack.toDataURL('image/jpeg', 0.98);
+        const imgRatio = canvasBack.height / canvasBack.width;
+        let pdfW = pageW;
+        let pdfH = pdfW * imgRatio;
+
+        if (pdfH <= pageH) {
+          pdf.addImage(imgData, 'JPEG', 0, 0, pdfW, pdfH, undefined, 'FAST');
+        } else {
+          const scale = pageH / pdfH;
+          const scaledW = pdfW * scale;
+          const offsetX = (pageW - scaledW) / 2;
+          pdf.addImage(imgData, 'JPEG', offsetX, 0, scaledW, pageH, undefined, 'FAST');
+        }
         pageCount++;
       }
 
       if (pageCount > 0) {
+        const safeInvoiceNo = (invoice.invoiceNo || 'Draft').replace(/[\/\\?%*:|"<>]/g, '_');
         const suffix = pages === 'back' ? '_Heritage' : pages === 'both' ? '_2Sided' : '';
-        const filename = `Invoice_${invoice.invoiceNo || 'Draft'}${suffix}.pdf`;
+        const filename = `Invoice_${safeInvoiceNo}${suffix}.pdf`;
         pdf.save(filename);
       }
     } catch (err) {
       console.error('PDF generation failed:', err);
       alert('PDF generation error: ' + (err.message || 'Unknown error'));
+    } finally {
+      if (scrollContainer) {
+        scrollContainer.scrollTop = prevScrollTop;
+        scrollContainer.scrollLeft = prevScrollLeft;
+      }
+      window.scrollTo(prevWinX, prevWinY);
+      setIsDownloading(false);
+      setDownloadProgressText('');
     }
   };
 
 
   const handleDownloadImage = async () => {
+    if (isDownloading) return;
+    setIsDownloading(true);
+    setDownloadProgressText('Generating Image...');
+
+    const scrollContainer = document.querySelector('.print-invoice-scroll-container');
+    const prevScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
+    const prevScrollLeft = scrollContainer ? scrollContainer.scrollLeft : 0;
+    const prevWinY = window.scrollY || 0;
+    const prevWinX = window.scrollX || 0;
+
     try {
       const targetId = (previewTab === 'back' || printMode === 'heritage_only') ? 'printable-invoice-back' : 'printable-invoice';
       const element = document.getElementById(targetId) || document.getElementById('printable-invoice');
       if (!element) return;
+
+      if (scrollContainer) {
+        scrollContainer.scrollTop = 0;
+        scrollContainer.scrollLeft = 0;
+      }
+      window.scrollTo(0, 0);
 
       const origDisplay = element.style.display;
       const parentEl = element.parentElement;
@@ -206,31 +325,60 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
       if (origDisplay === 'none') element.style.display = 'flex';
       if (parentEl && origParentDisplay === 'none') parentEl.style.display = 'block';
 
-      await new Promise((r) => setTimeout(r, 60));
+      await new Promise((r) => setTimeout(r, 80));
 
       const canvas = await html2canvas(element, {
         scale: 2.5,
         useCORS: true,
         allowTaint: true,
-        backgroundColor: '#ffffff',
+        backgroundColor: '#fdfaf2',
         logging: false,
         imageTimeout: 15000,
-        windowWidth: document.documentElement.clientWidth || window.innerWidth || 1440,
-        windowHeight: document.documentElement.clientHeight || window.innerHeight || 900,
+        scrollX: 0,
+        scrollY: 0,
+        x: 0,
+        y: 0,
+        windowWidth: 1200,
       });
 
       if (origDisplay === 'none') element.style.display = origDisplay;
       if (parentEl && origParentDisplay === 'none') parentEl.style.display = origParentDisplay;
 
-      const filename = `Invoice_${invoice.invoiceNo || 'Draft'}_${targetId === 'printable-invoice-back' ? 'BackCard' : 'Bill'}.png`;
-      const link = document.createElement('a');
-      link.download = filename;
-      link.href = canvas.toDataURL('image/png');
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+      const safeInvoiceNo = (invoice.invoiceNo || 'Draft').replace(/[\/\\?%*:|"<>]/g, '_');
+      const filename = `Invoice_${safeInvoiceNo}_${targetId === 'printable-invoice-back' ? 'BackCard' : 'Bill'}.png`;
+
+      canvas.toBlob((blob) => {
+        if (!blob) {
+          const link = document.createElement('a');
+          link.download = filename;
+          link.href = canvas.toDataURL('image/png');
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+          return;
+        }
+        const blobUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.download = filename;
+        link.href = blobUrl;
+        document.body.appendChild(link);
+        link.click();
+        setTimeout(() => {
+          document.body.removeChild(link);
+          URL.revokeObjectURL(blobUrl);
+        }, 1500);
+      }, 'image/png');
     } catch (err) {
       console.error('Image generation failed:', err);
+      alert('Image generation error: ' + (err.message || 'Unknown error'));
+    } finally {
+      if (scrollContainer) {
+        scrollContainer.scrollTop = prevScrollTop;
+        scrollContainer.scrollLeft = prevScrollLeft;
+      }
+      window.scrollTo(prevWinX, prevWinY);
+      setIsDownloading(false);
+      setDownloadProgressText('');
     }
   };
 
@@ -250,16 +398,15 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
             color: '#451a03',
             position: 'relative',
             border: '2px solid #b45309',
-            boxShadow: 'inset 0 0 0 3px #fcfaf6, inset 0 0 0 5px #d4af37, inset 0 0 0 7px #fcfaf6, inset 0 0 0 8px #cbd5e1',
+            boxShadow: 'none',
             borderRadius: '4px',
             boxSizing: 'border-box',
             display: 'flex',
             flexDirection: 'column',
             justifyContent: 'space-between',
             minHeight: '1093px',
-            height: '1093px',
-            width: '100%',
-            overflow: 'hidden'
+            height: 'auto',
+            width: '100%'
           }}
         >
           {/* Main Authentic Luxury Heritage Art Card */}
@@ -315,7 +462,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', lineHeight: '1.3' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                 <Phone size={13} color="#b45309" />
-                <span>Phone: <strong>+91 {invoice.shopPhone || settings.shopPhone || "9617444445"}</strong></span>
+                <span>Phone: <strong>{formatShopPhone(invoice.shopPhone || settings.shopPhone)}</strong></span>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                 <Mail size={13} color="#b45309" />
@@ -343,16 +490,15 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
             color: '#451a03',
             position: 'relative',
             border: '2px solid #b45309',
-            boxShadow: 'inset 0 0 0 3px #fdfbf7, inset 0 0 0 5px #d4af37, inset 0 0 0 7px #fdfbf7, inset 0 0 0 8px #cbd5e1',
+            boxShadow: 'none',
             borderRadius: '4px',
             boxSizing: 'border-box',
             display: 'flex',
             flexDirection: 'column',
             justifyContent: 'space-between',
             minHeight: '1093px',
-            height: '1093px',
-            width: '100%',
-            overflow: 'hidden'
+            height: 'auto',
+            width: '100%'
           }}
         >
           {/* Subtle Watermark Monogram */}
@@ -363,14 +509,24 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
             transform: 'translate(-50%, -50%)',
             width: '420px',
             height: '420px',
-            backgroundImage: `url(${activeLogo})`,
-            backgroundSize: 'contain',
-            backgroundRepeat: 'no-repeat',
-            backgroundPosition: 'center',
-            opacity: 0.02,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
             pointerEvents: 'none',
             zIndex: 0
-          }} />
+          }}>
+            <img 
+              src={activeLogo} 
+              alt="" 
+              style={{
+                width: '100%',
+                height: '100%',
+                objectFit: 'contain',
+                opacity: 0.02,
+                display: 'block'
+              }} 
+            />
+          </div>
 
           {/* 1. TOP ROYAL EMBLEM & BRAND TITLE */}
           <div style={{ textAlign: 'center', position: 'relative', zIndex: 1, marginBottom: '4px' }}>
@@ -411,7 +567,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
               gap: '10px',
               marginTop: '2px'
             }}>
-              <div style={{ height: '1px', width: '45px', background: 'linear-gradient(to right, transparent, #b45309)' }} />
+              <div style={{ height: '1px', width: '45px', backgroundColor: '#b45309', opacity: 0.5 }} />
               <span style={{ 
                 fontFamily: "'Playfair Display', Georgia, serif", 
                 fontSize: '13px', 
@@ -422,7 +578,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
               }}>
                 A Legacy of Maheshwari Handloom
               </span>
-              <div style={{ height: '1px', width: '45px', background: 'linear-gradient(to left, transparent, #b45309)' }} />
+              <div style={{ height: '1px', width: '45px', backgroundColor: '#b45309', opacity: 0.5 }} />
             </div>
           </div>
 
@@ -454,7 +610,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
               overflow: 'hidden'
             }}>
               <img 
-                src="/maheshwar_heritage_mural_portrait.png" 
+                src="/maheshwar_heritage_mural_portrait.jpg" 
                 alt="Rajmata Devi Ahilyabai Holkar & Traditional Maheshwari Pit-Loom Weaving Heritage Mural" 
                 style={{
                   width: '100%',
@@ -526,7 +682,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '2.5px', lineHeight: '1.25' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
                 <Phone size={12} color="#b45309" />
-                <span>Phone: <strong>+91 {invoice.shopPhone || settings.shopPhone || "9617444445"}</strong></span>
+                <span>Phone: <strong>{formatShopPhone(invoice.shopPhone || settings.shopPhone)}</strong></span>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
                 <Mail size={12} color="#b45309" />
@@ -555,16 +711,15 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
           color: '#451a03',
           position: 'relative',
           border: '2px solid #b45309',
-          boxShadow: 'inset 0 0 0 3px #fdfbf7, inset 0 0 0 5px #d4af37, inset 0 0 0 7px #fdfbf7, inset 0 0 0 8px #cbd5e1',
+          boxShadow: 'none',
           borderRadius: '4px',
           boxSizing: 'border-box',
           display: 'flex',
           flexDirection: 'column',
           justifyContent: 'space-between',
           minHeight: '1093px',
-          height: '1093px',
-          width: '100%',
-          overflow: 'hidden'
+          height: 'auto',
+          width: '100%'
         }}
       >
         {/* Subtle Watermark Monogram */}
@@ -575,14 +730,24 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
           transform: 'translate(-50%, -50%)',
           width: '420px',
           height: '420px',
-          backgroundImage: `url(${activeLogo})`,
-          backgroundSize: 'contain',
-          backgroundRepeat: 'no-repeat',
-          backgroundPosition: 'center',
-          opacity: 0.02,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
           pointerEvents: 'none',
           zIndex: 0
-        }} />
+        }}>
+          <img 
+            src={activeLogo} 
+            alt="" 
+            style={{
+              width: '100%',
+              height: '100%',
+              objectFit: 'contain',
+              opacity: 0.02,
+              display: 'block'
+            }} 
+          />
+        </div>
 
         {/* 1. TOP ROYAL EMBLEM & BRAND TITLE */}
         <div style={{ textAlign: 'center', position: 'relative', zIndex: 1 }}>
@@ -623,7 +788,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
             gap: '10px',
             marginTop: '2px'
           }}>
-            <div style={{ height: '1px', width: '45px', background: 'linear-gradient(to right, transparent, #b45309)' }} />
+            <div style={{ height: '1px', width: '45px', backgroundColor: '#b45309', opacity: 0.5 }} />
             <span style={{ 
               fontFamily: "'Playfair Display', Georgia, serif", 
               fontSize: '13px', 
@@ -634,7 +799,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
             }}>
               A Legacy of Maheshwari Handloom
             </span>
-            <div style={{ height: '1px', width: '45px', background: 'linear-gradient(to left, transparent, #b45309)' }} />
+            <div style={{ height: '1px', width: '45px', backgroundColor: '#b45309', opacity: 0.5 }} />
           </div>
         </div>
 
@@ -759,7 +924,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '2.5px', lineHeight: '1.25' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
               <Phone size={12} color="#b45309" />
-              <span>Phone: <strong>+91 {invoice.shopPhone || settings.shopPhone || "9617444445"}</strong></span>
+              <span>Phone: <strong>{formatShopPhone(invoice.shopPhone || settings.shopPhone)}</strong></span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
               <Mail size={12} color="#b45309" />
@@ -790,24 +955,27 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
         @media print {
           @page {
             size: A4 portrait;
-            margin: 0;
+            margin: 4mm;
           }
-          .no-print {
-            display: none !important;
+          html, body {
+            overflow: visible !important;
+            height: auto !important;
           }
-          .page-break-screen-divider {
+          .no-print, .page-break-screen-divider {
             display: none !important;
           }
           
           /* Duplex 2-Sided Mode */
-          .duplex-mode #printable-invoice {
+          .duplex-mode #printable-invoice,
+          .duplex-mode .print-invoice-page1-wrap {
             display: flex !important;
             page-break-after: always !important;
             break-after: page !important;
             page-break-inside: avoid !important;
             break-inside: avoid !important;
           }
-          .duplex-mode #printable-invoice-back {
+          .duplex-mode #printable-invoice-back,
+          .duplex-mode .print-invoice-page2-wrap {
             display: flex !important;
             page-break-before: always !important;
             break-before: page !important;
@@ -818,22 +986,26 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
           }
 
           /* Single Page: Invoice Only */
-          .invoice-only-mode #printable-invoice {
+          .invoice-only-mode #printable-invoice,
+          .invoice-only-mode .print-invoice-page1-wrap {
             display: flex !important;
             page-break-after: avoid !important;
             break-after: avoid !important;
             page-break-inside: avoid !important;
             break-inside: avoid !important;
           }
-          .invoice-only-mode #printable-invoice-back {
+          .invoice-only-mode #printable-invoice-back,
+          .invoice-only-mode .print-invoice-page2-wrap {
             display: none !important;
           }
 
           /* Single Page: Heritage Back Only */
-          .heritage-only-mode #printable-invoice {
+          .heritage-only-mode #printable-invoice,
+          .heritage-only-mode .print-invoice-page1-wrap {
             display: none !important;
           }
-          .heritage-only-mode #printable-invoice-back {
+          .heritage-only-mode #printable-invoice-back,
+          .heritage-only-mode .print-invoice-page2-wrap {
             display: flex !important;
             page-break-after: avoid !important;
             break-after: avoid !important;
@@ -896,11 +1068,12 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
                   className="btn btn-emerald btn-sm"
                   onClick={() => setShowPdfDropdown(prev => !prev)}
                   title="Download PDF options"
-                  style={{ fontWeight: '700', display: 'flex', alignItems: 'center', gap: '5px' }}
+                  disabled={isDownloading}
+                  style={{ fontWeight: '700', display: 'flex', alignItems: 'center', gap: '5px', opacity: isDownloading ? 0.7 : 1 }}
                 >
-                  <Download size={15} /> Download PDF ▾
+                  <Download size={15} /> {isDownloading ? (downloadProgressText || 'Downloading...') : 'Download PDF ▾'}
                 </button>
-                {showPdfDropdown && (
+                {showPdfDropdown && !isDownloading && (
                   <div style={{
                     position: 'absolute',
                     top: '110%',
@@ -910,7 +1083,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
                     borderRadius: '8px',
                     boxShadow: '0 6px 20px rgba(0,0,0,0.18)',
                     zIndex: 9999,
-                    minWidth: '210px',
+                    minWidth: '220px',
                     overflow: 'hidden'
                   }}>
                     <button
@@ -961,9 +1134,10 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
                 className="btn btn-primary btn-sm" 
                 onClick={handleDownloadImage} 
                 title="Download high-resolution image for WhatsApp"
-                style={{ fontWeight: '700', display: 'flex', alignItems: 'center', gap: '5px' }}
+                disabled={isDownloading}
+                style={{ fontWeight: '700', display: 'flex', alignItems: 'center', gap: '5px', opacity: isDownloading ? 0.7 : 1 }}
               >
-                <Download size={15} /> Download Image
+                <Download size={15} /> {isDownloading ? 'Downloading...' : 'Download Image'}
               </button>
               <button 
                 type="button"
@@ -1208,7 +1382,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
           
           {/* ════ PAGE 1: TAX INVOICE / BILL ════ */}
           <div 
-            className={`print-invoice-layout ${printMode === 'duplex_2sided' ? 'print-page-break' : ''}`} 
+            className={`print-invoice-page1-wrap print-invoice-layout ${printMode === 'duplex_2sided' ? 'print-page-break' : ''}`} 
             id="printable-invoice" 
             style={{ 
               display: showFront ? 'flex' : 'none',
@@ -1218,7 +1392,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
               color: '#4a2c11', 
               position: 'relative', 
               border: '3px double #b45309', 
-              boxShadow: 'inset 0 0 0 2px #d4af37, inset 0 0 0 4px #fdfaf2, inset 0 0 0 5px #cbd5e1', 
+              boxShadow: 'none', 
               borderRadius: '4px', 
               boxSizing: 'border-box', 
               flexDirection: 'column', 
@@ -1229,6 +1403,20 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
               maxWidth: '794px'
             }}
           >
+              {/* Gold Inner Border Accent (Native CSS border, zero html2canvas shadow bug) */}
+              <div style={{
+                position: 'absolute',
+                top: '3px',
+                left: '3px',
+                right: '3px',
+                bottom: '3px',
+                border: '1.5px solid #d4af37',
+                borderRadius: '3px',
+                pointerEvents: 'none',
+                background: 'transparent',
+                zIndex: 0
+              }} />
+
               {/* Centered background watermark logo */}
               {!isAmbekarInvoice && (
                 <div style={{
@@ -1238,14 +1426,24 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
                   transform: 'translate(-50%, -50%)',
                   width: isFewItems ? '320px' : (isMediumItems ? '280px' : '230px'),
                   height: isFewItems ? '320px' : (isMediumItems ? '280px' : '230px'),
-                  backgroundImage: `url(${activeLogo})`,
-                  backgroundSize: 'contain',
-                  backgroundRepeat: 'no-repeat',
-                  backgroundPosition: 'center',
-                  opacity: 0.035,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
                   pointerEvents: 'none',
                   zIndex: 0
-                }} />
+                }}>
+                  <img 
+                    src={activeLogo} 
+                    alt="" 
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'contain',
+                      opacity: 0.035,
+                      display: 'block'
+                    }} 
+                  />
+                </div>
               )}
 
               {/* TOP GROUP: Header, Meta Banner, Customer Info */}
@@ -1263,7 +1461,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
                   position: 'relative',
                   zIndex: 1,
                   border: '1px solid #b45309',
-                  boxShadow: 'inset 0 0 0 2px #fef3c7, 0 2px 6px rgba(180,83,9,0.08)'
+                  boxShadow: '0 2px 6px rgba(180,83,9,0.08)'
                 }}>
                   {/* Left Brand Column */}
                   <div style={{ display: 'flex', alignItems: 'center', gap: isFewItems ? '16px' : '12px' }}>
@@ -1306,13 +1504,13 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '6px', borderBottom: '1px solid #fed7aa', paddingBottom: '3px' }}>
                       <span style={{ color: '#b45309', fontSize: '0.85rem' }}>📞</span>
-                      <span style={{ fontWeight: '700', color: '#451a03' }}>+{settings.shopPhone || '91-9617444445'}</span>
+                      <span style={{ fontWeight: '700', color: '#451a03' }}>{formatShopPhone(settings.shopPhone)}</span>
                     </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', borderBottom: !isAmbekarInvoice && settings.shopGSTIN ? '1px solid #fed7aa' : 'none', paddingBottom: !isAmbekarInvoice && settings.shopGSTIN ? '3px' : 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', borderBottom: !isAmbekarInvoice && !isReotiRetail && settings.shopGSTIN ? '1px solid #fed7aa' : 'none', paddingBottom: !isAmbekarInvoice && !isReotiRetail && settings.shopGSTIN ? '3px' : 0 }}>
                       <span style={{ color: '#b45309', fontSize: '0.85rem' }}>✉️</span>
                       <span style={{ fontSize: isFewItems ? '0.78rem' : '0.74rem', color: '#451a03', fontWeight: '500' }}>{settings.shopEmail}</span>
                     </div>
-                    {!isAmbekarInvoice && settings.shopGSTIN && (
+                    {!isAmbekarInvoice && !isReotiRetail && settings.shopGSTIN && (
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                         <span style={{ color: '#b45309', fontSize: '0.88rem', fontWeight: '800' }}>🏛️</span>
                         <span style={{ fontSize: isFewItems ? '0.8rem' : '0.76rem', fontWeight: '800', color: '#78350f' }}>
@@ -1397,7 +1595,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
               <div style={{ flex: '1 1 auto', display: 'flex', flexDirection: 'column', margin: `${sectionMarginBottom} 0`, position: 'relative', zIndex: 1 }}>
                 <table className="print-table" style={{ width: '100%', borderCollapse: 'collapse', height: '100%' }}>
                   <thead>
-                    <tr style={{ backgroundColor: '#f8fafc' }}>
+                    <tr style={{ backgroundColor: '#faf5ea' }}>
                       <th style={{ border: '1px solid #94a3b8', padding: cellPadding, fontSize: cellFontSize, textAlign: 'center', width: '4%' }}>#</th>
                       <th style={{ border: '1px solid #94a3b8', padding: cellPadding, fontSize: cellFontSize, textAlign: 'left', width: '42%' }}>Item Description</th>
                       <th style={{ border: '1px solid #94a3b8', padding: cellPadding, fontSize: cellFontSize, textAlign: 'center', width: '9%' }}>HSN</th>
@@ -1440,7 +1638,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
                     ))}
                   </tbody>
                   <tfoot>
-                    <tr style={{ fontWeight: 'bold', backgroundColor: '#f8fafc' }}>
+                    <tr style={{ fontWeight: 'bold', backgroundColor: '#faf5ea' }}>
                       <td colSpan={5} style={{ border: '1px solid #cbd5e1', padding: cellPadding, textAlign: 'right', fontSize: cellFontSize }}>Total Quantity:</td>
                       <td style={{ border: '1px solid #cbd5e1', padding: cellPadding, textAlign: 'center', fontSize: cellFontSize }}>{totalQty}</td>
                       <td style={{ border: '1px solid #cbd5e1', padding: cellPadding }}></td>
@@ -1476,7 +1674,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
                           <p style={{ margin: '2px 0', lineHeight: '1.25' }}>A/C Name: <strong>{acHolderName}</strong></p>
                           <p style={{ margin: '2px 0', lineHeight: '1.25' }}>Bank: <strong>{settings.bankName || (isAmbekarInvoice ? 'HDFC Bank' : 'HDFC')}</strong></p>
                           <p style={{ margin: '2px 0', lineHeight: '1.25' }}>Account No: <strong>{settings.bankAccountNo || (isAmbekarInvoice ? '50100394215668' : '99954444444445')}</strong></p>
-                          <p style={{ margin: '2px 0', lineHeight: '1.25' }}>IFSC Code: <strong>{settings.bankIFSC || (isAmbekarInvoice ? 'HDFC0002116' : 'HDFC0002089')}</strong></p>
+                          <p style={{ margin: '2px 0', lineHeight: '1.25' }}>IFSC Code: <strong>{settings.bankIFSC || 'HDFC0002116'}</strong></p>
                           <p style={{ margin: '2px 0', lineHeight: '1.25' }}>Branch: <strong>{settings.bankBranch || (isAmbekarInvoice ? 'Maheshwar' : 'Maheshwar Branch')}</strong></p>
                         </div>
                         <div style={{ textAlign: 'center', flexShrink: 0, border: '1px solid #cbd5e1', borderRadius: '6px', padding: isFewItems ? '5px 8px' : '3px 4px', backgroundColor: '#fffef9' }}>
@@ -1531,7 +1729,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
                             <td style={{ padding: calcCellPadding, border: '1px solid #cbd5e1', textAlign: 'right', fontSize: isFewItems ? '0.85rem' : '0.78rem' }}>₹{(invoice.roundOff || 0).toFixed(2)}</td>
                           </tr>
                         )}
-                        <tr style={{ fontWeight: 'bold', fontSize: isFewItems ? '1.02rem' : '0.92rem', backgroundColor: '#f1f5f9' }}>
+                        <tr style={{ fontWeight: 'bold', fontSize: isFewItems ? '1.02rem' : '0.92rem', backgroundColor: '#fef7e6' }}>
                           <td style={{ padding: isFewItems ? '7px 8px' : '5px', border: '2px solid #000' }}>
                             {advanceAdjustedVal > 0 ? 'Gross Total Amount:' : 'Net Payable Amount:'}
                           </td>
@@ -1636,7 +1834,7 @@ export default function PrintInvoiceModal({ isOpen, invoice, settings, onClose, 
           )}
 
           {/* ════ PAGE 2: HERITAGE BACK CARD ════ */}
-          <div style={{ width: '100%', maxWidth: '794px', display: showBack ? 'block' : 'none' }}>
+          <div className="print-invoice-page2-wrap" style={{ width: '100%', maxWidth: '794px', display: showBack ? 'block' : 'none' }}>
             {renderInvoiceHeritageBack()}
           </div>
 

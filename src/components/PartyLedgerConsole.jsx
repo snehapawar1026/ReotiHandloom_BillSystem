@@ -30,11 +30,68 @@ const formatDateShort = (dateStr) => {
   return `${day}-${month}-${year}`;
 };
 
+// Helper to build auto Receipt / Payment entries for an invoice (respecting individual settlement dates)
+const buildAutoPaymentVouchers = (inv, isPN, stripVchNo = false) => {
+  const total = parseFloat(inv.grandTotal) || 0;
+  const paidVal = inv.paidAmount !== undefined && inv.paidAmount !== null
+    ? parseFloat(inv.paidAmount)
+    : (inv.paymentStatus === 'Unpaid' ? 0 : total);
+  if (paidVal <= 0) return [];
+
+  const vchNoVal = stripVchNo
+    ? (inv.invoiceNo ? inv.invoiceNo.replace(/[^0-9]/g, '') || inv.invoiceNo : '')
+    : (inv.invoiceNo || '');
+
+  if (Array.isArray(inv.settlements) && inv.settlements.length > 0) {
+    return inv.settlements
+      .filter(stl => (parseFloat(stl.amount) || 0) > 0)
+      .map((stl, idx) => {
+        const amt = parseFloat(stl.amount) || 0;
+        const payDate = stl.date || inv.lastSettlementDate || inv.date || '';
+        const mode = stl.mode || inv.paymentMode || 'Cash';
+        const noteSuffix = stl.note ? ` - ${stl.note}` : '';
+        return {
+          id: `inv_pay_${inv.invoiceNo}_${stl.id || idx}`,
+          partyName: inv.customerName || 'Walk-in Customer',
+          date: payDate,
+          drCr: isPN ? 'Dr' : 'Cr',
+          particulars: isPN
+            ? `Payment Paid against PN #${inv.invoiceNo} (${mode})${noteSuffix}`
+            : `Payment Recd against Bill #${inv.invoiceNo} (${mode})${noteSuffix}`,
+          vchType: isPN ? 'Payment' : 'Receipt',
+          vchNo: vchNoVal,
+          debit: isPN ? amt : 0,
+          credit: isPN ? 0 : amt,
+          isAutoBill: true,
+          rawDate: new Date(payDate || '2000-01-01').getTime() + 1000 + idx
+        };
+      });
+  }
+
+  const payDate = inv.lastSettlementDate || inv.date || '';
+  return [{
+    id: `inv_pay_${inv.invoiceNo}`,
+    partyName: inv.customerName || 'Walk-in Customer',
+    date: payDate,
+    drCr: isPN ? 'Dr' : 'Cr',
+    particulars: isPN
+      ? `Payment Paid against PN #${inv.invoiceNo} (${inv.paymentMode || 'Cash'})`
+      : `Payment Recd against Bill #${inv.invoiceNo} (${inv.paymentMode || 'Cash'})`,
+    vchType: isPN ? 'Payment' : 'Receipt',
+    vchNo: vchNoVal,
+    debit: isPN ? paidVal : 0,
+    credit: isPN ? 0 : paidVal,
+    isAutoBill: true,
+    rawDate: new Date(payDate || '2000-01-01').getTime() + 1000
+  }];
+};
+
 export default function PartyLedgerConsole({ 
   invoices = [], 
   ledgerEntries = [], 
   settings = {}, 
   systemMode = 'reoti',
+  initialParty = '',
   onSaveLedgerEntry, 
   onDeleteLedgerEntry 
 }) {
@@ -50,7 +107,7 @@ export default function PartyLedgerConsole({
   // Extract all unique party names from invoices and ledger entries for current mode
   const existingParties = useMemo(() => {
     const set = new Set();
-    const isReoti = systemMode === 'reoti' || systemMode === 'reoti_cn';
+    const isReoti = systemMode === 'reoti' || systemMode === 'reoti_cn' || systemMode === 'reoti_retail';
     if (isReoti) {
       set.add('Jayshree');
       set.add('Samasta');
@@ -74,8 +131,15 @@ export default function PartyLedgerConsole({
   const [partyAddress, setPartyAddress] = useState('');
   const [partyPhone, setPartyPhone] = useState('');
 
-  // Auto select first party when store mode or existingParties changes
+  // Auto select initialParty or first party when store mode or existingParties changes
   React.useEffect(() => {
+    if (initialParty && existingParties.some(p => p.toLowerCase() === initialParty.trim().toLowerCase())) {
+      const matched = existingParties.find(p => p.toLowerCase() === initialParty.trim().toLowerCase());
+      if (matched) {
+        setSelectedParty(matched);
+        return;
+      }
+    }
     if (existingParties.length > 0) {
       if (!selectedParty || !existingParties.includes(selectedParty)) {
         setSelectedParty(existingParties[0]);
@@ -83,7 +147,7 @@ export default function PartyLedgerConsole({
     } else {
       setSelectedParty('');
     }
-  }, [systemMode, existingParties]);
+  }, [systemMode, existingParties, initialParty]);
   
   // Date range filters (Default empty to show ALL entries)
   const [fromDate, setFromDate] = useState('');
@@ -105,11 +169,23 @@ export default function PartyLedgerConsole({
   // Auto-sync Party Address and Mobile Number from existing invoices or ledger if available
   React.useEffect(() => {
     if (selectedParty) {
+      // Check custom/edited customer profiles first (highest priority for address changes)
+      try {
+        const stored = localStorage.getItem('rh_custom_customer_profiles');
+        const customList = stored ? JSON.parse(stored) : [];
+        const matchCustom = customList.find(c => c.customerName && c.customerName.trim().toLowerCase() === selectedParty.trim().toLowerCase());
+        if (matchCustom && (matchCustom.customerAddress || matchCustom.customerPhone)) {
+          if (matchCustom.customerAddress) setPartyAddress(matchCustom.customerAddress);
+          if (matchCustom.customerPhone) setPartyPhone(matchCustom.customerPhone);
+          return;
+        }
+      } catch (e) {}
+
       const match = (invoices || []).find(inv => inv.customerName && inv.customerName.trim().toLowerCase() === selectedParty.trim().toLowerCase());
       if (match && (match.customerAddress || match.customerPhone)) {
         setPartyAddress(match.customerAddress || '');
         setPartyPhone(match.customerPhone || '');
-      } else if (selectedParty.toLowerCase() === 'jayshree' && (systemMode === 'reoti' || systemMode === 'reoti_cn')) {
+      } else if (selectedParty.toLowerCase() === 'jayshree' && (systemMode === 'reoti' || systemMode === 'reoti_cn' || systemMode === 'reoti_retail')) {
         setPartyPhone('9869050598');
         setPartyAddress('Shop No. - 01 Pethe Building Ranade Road, Dadar (west), Mumbai - 400028, (M.H.)');
       } else {
@@ -129,14 +205,13 @@ export default function PartyLedgerConsole({
 
     // 1. Invoices from Bill Ledger Archive
     invoices.forEach(inv => {
-      const isCN = inv.isCreditNote || (inv.invoiceNo && inv.invoiceNo.includes('CN')) || systemMode === 'reoti_cn';
-      const isPN = inv.isPurchaseNote || (inv.invoiceNo && inv.invoiceNo.includes('PN')) || systemMode === 'ambekar_pn';
+      const isCN = inv.isCreditNote || inv.storeMode === 'reoti_cn' || (inv.invoiceNo && inv.invoiceNo.includes('CN'));
+      const isPN = inv.isPurchaseNote || inv.storeMode === 'ambekar_pn' || (inv.invoiceNo && inv.invoiceNo.includes('PN'));
       
       let vchType = isCN ? 'Credit Note' : (isPN ? 'Purchase Note' : (inv.isManualEntry ? 'Sales Bill' : 'Sales Invoice'));
-      let drCr = isCN ? 'Cr' : 'Dr';
-      let debit = isCN ? 0 : (parseFloat(inv.grandTotal) || 0);
-      let credit = isCN ? (parseFloat(inv.grandTotal) || 0) : 0;
-      const total = parseFloat(inv.grandTotal) || 0;
+      let drCr = (isCN || isPN) ? 'Cr' : 'Dr';
+      let debit = (isCN || isPN) ? 0 : (parseFloat(inv.grandTotal) || 0);
+      let credit = (isCN || isPN) ? (parseFloat(inv.grandTotal) || 0) : 0;
 
       let itemDesc = '';
       if (inv.items && inv.items.length > 0) {
@@ -145,12 +220,16 @@ export default function PartyLedgerConsole({
       if (!itemDesc && inv.remarks) itemDesc = inv.remarks;
       if (!itemDesc) itemDesc = 'Handloom Goods Purchase';
 
+      const refPrefix = isCN
+        ? `[CN #${inv.invoiceNo}${inv.originalInvoiceNo ? ` | Agst ${inv.originalInvoiceNo}` : ''}]`
+        : `[Bill #${inv.invoiceNo}]`;
+
       list.push({
         id: `inv_${inv.invoiceNo}`,
         partyName: inv.customerName || 'Walk-in Customer',
         date: inv.date || '',
         drCr,
-        particulars: `[Bill #${inv.invoiceNo}] ${itemDesc}`,
+        particulars: `${refPrefix} ${itemDesc}`,
         vchType,
         vchNo: inv.invoiceNo || '',
         debit,
@@ -160,21 +239,8 @@ export default function PartyLedgerConsole({
       });
 
       // Auto Receipt / Payment entry if paid
-      const paidVal = inv.paidAmount !== undefined && inv.paidAmount !== null ? parseFloat(inv.paidAmount) : (inv.paymentStatus === 'Unpaid' ? 0 : total);
-      if (paidVal > 0 && !isCN) {
-        list.push({
-          id: `inv_pay_${inv.invoiceNo}`,
-          partyName: inv.customerName || 'Walk-in Customer',
-          date: inv.date || '',
-          drCr: isPN ? 'Dr' : 'Cr',
-          particulars: isPN ? `Payment Paid against PN #${inv.invoiceNo} (${inv.paymentMode || 'Cash'})` : `Payment Recd against Bill #${inv.invoiceNo} (${inv.paymentMode || 'Cash'})`,
-          vchType: isPN ? 'Payment' : 'Receipt',
-          vchNo: inv.invoiceNo || '',
-          debit: isPN ? paidVal : 0,
-          credit: isPN ? 0 : paidVal,
-          isAutoBill: true,
-          rawDate: new Date(inv.date || '2000-01-01').getTime() + 1000
-        });
+      if (!isCN) {
+        list.push(...buildAutoPaymentVouchers(inv, isPN, false));
       }
     });
 
@@ -206,7 +272,7 @@ export default function PartyLedgerConsole({
 
       // Find contact info
       const matchInv = invoices.find(inv => inv.customerName && inv.customerName.trim().toLowerCase() === partyNorm);
-      const isReotiParty = partyNorm === 'jayshree' && (systemMode === 'reoti' || systemMode === 'reoti_cn');
+      const isReotiParty = partyNorm === 'jayshree' && (systemMode === 'reoti' || systemMode === 'reoti_cn' || systemMode === 'reoti_retail');
       const phone = matchInv?.customerPhone || (isReotiParty ? '9869050598' : '');
       const address = matchInv?.customerAddress || (isReotiParty ? 'Shop No. - 01 Pethe Building Ranade Road, Dadar (west), Mumbai - 400028, (M.H.)' : '');
 
@@ -218,10 +284,17 @@ export default function PartyLedgerConsole({
         if (inv.customerName && inv.customerName.trim().toLowerCase() === partyNorm) {
           count++;
           const tot = parseFloat(inv.grandTotal) || 0;
-          if (inv.isCreditNote || (inv.invoiceNo && inv.invoiceNo.includes('CN'))) {
-            debTotal += tot;
-          } else {
+          const isCN = inv.isCreditNote || inv.storeMode === 'reoti_cn' || (inv.invoiceNo && inv.invoiceNo.includes('CN'));
+          const isPN = inv.isPurchaseNote || inv.storeMode === 'ambekar_pn' || (inv.invoiceNo && inv.invoiceNo.includes('PN'));
+          const paidVal = inv.paidAmount !== undefined && inv.paidAmount !== null ? parseFloat(inv.paidAmount) : (inv.paymentStatus === 'Unpaid' ? 0 : tot);
+          if (isCN) {
             credTotal += tot;
+          } else if (isPN) {
+            credTotal += tot;
+            if (paidVal > 0) debTotal += paidVal;
+          } else {
+            debTotal += tot;
+            if (paidVal > 0) credTotal += paidVal;
           }
         }
       });
@@ -291,14 +364,13 @@ export default function PartyLedgerConsole({
     // 1. Convert Invoices to Ledger Vouchers
     invoices.forEach(inv => {
       if (inv.customerName && inv.customerName.trim().toLowerCase() === partyNorm) {
-        const isCN = inv.isCreditNote || (inv.invoiceNo && inv.invoiceNo.includes('CN')) || systemMode === 'reoti_cn';
-        const isPN = inv.isPurchaseNote || (inv.invoiceNo && inv.invoiceNo.includes('PN')) || systemMode === 'ambekar_pn';
+        const isCN = inv.isCreditNote || inv.storeMode === 'reoti_cn' || (inv.invoiceNo && inv.invoiceNo.includes('CN'));
+        const isPN = inv.isPurchaseNote || inv.storeMode === 'ambekar_pn' || (inv.invoiceNo && inv.invoiceNo.includes('PN'));
         
         let vchType = isCN ? 'Credit Note' : (isPN ? 'Purchase Note' : (inv.isManualEntry ? 'Sales Bill' : 'Sales Invoice'));
-        let drCr = isCN ? 'Cr' : 'Dr';
-        let debit = isCN ? 0 : (parseFloat(inv.grandTotal) || 0);
-        let credit = isCN ? (parseFloat(inv.grandTotal) || 0) : 0;
-        const total = parseFloat(inv.grandTotal) || 0;
+        let drCr = (isCN || isPN) ? 'Cr' : 'Dr';
+        let debit = (isCN || isPN) ? 0 : (parseFloat(inv.grandTotal) || 0);
+        let credit = (isCN || isPN) ? (parseFloat(inv.grandTotal) || 0) : 0;
 
         let itemDesc = '';
         if (inv.items && inv.items.length > 0) {
@@ -307,12 +379,16 @@ export default function PartyLedgerConsole({
         if (!itemDesc && inv.remarks) itemDesc = inv.remarks;
         if (!itemDesc) itemDesc = 'Handloom Goods Purchase';
 
+        const refPrefix = isCN
+          ? `[CN #${inv.invoiceNo}${inv.originalInvoiceNo ? ` | Agst ${inv.originalInvoiceNo}` : ''}]`
+          : `[Bill #${inv.invoiceNo}]`;
+
         list.push({
           id: `inv_${inv.invoiceNo}`,
           isAutoBill: true,
           date: inv.date || '',
           drCr,
-          particulars: `[Bill #${inv.invoiceNo}] ${itemDesc}`,
+          particulars: `${refPrefix} ${itemDesc}`,
           vchType,
           vchNo: inv.invoiceNo ? inv.invoiceNo.replace(/[^0-9]/g, '') || inv.invoiceNo : '',
           debit,
@@ -321,20 +397,8 @@ export default function PartyLedgerConsole({
         });
 
         // Auto Receipt / Payment entry if paid
-        const paidVal = inv.paidAmount !== undefined && inv.paidAmount !== null ? parseFloat(inv.paidAmount) : (inv.paymentStatus === 'Unpaid' ? 0 : total);
-        if (paidVal > 0 && !isCN) {
-          list.push({
-            id: `inv_pay_${inv.invoiceNo}`,
-            isAutoBill: true,
-            date: inv.date || '',
-            drCr: isPN ? 'Dr' : 'Cr',
-            particulars: isPN ? `Payment Paid against PN #${inv.invoiceNo} (${inv.paymentMode || 'Cash'})` : `Payment Recd against Bill #${inv.invoiceNo} (${inv.paymentMode || 'Cash'})`,
-            vchType: isPN ? 'Payment' : 'Receipt',
-            vchNo: inv.invoiceNo ? inv.invoiceNo.replace(/[^0-9]/g, '') || inv.invoiceNo : '',
-            debit: isPN ? paidVal : 0,
-            credit: isPN ? 0 : paidVal,
-            rawDate: new Date(inv.date || '2000-01-01').getTime() + 1000
-          });
+        if (!isCN) {
+          list.push(...buildAutoPaymentVouchers(inv, isPN, true));
         }
       }
     });
@@ -517,7 +581,7 @@ export default function PartyLedgerConsole({
     }
   };
 
-  const isAmbekar = systemMode === 'ambekar' || systemMode === 'ambekar_pn';
+  const isAmbekar = systemMode === 'ambekar' || systemMode === 'ambekar_pn' || systemMode === 'ambekar_retail';
   const activeShopName = isAmbekar 
     ? (settings.shopName && settings.shopName.includes('Ambekar') ? settings.shopName : 'Ambekar Handloom House')
     : (settings.shopName || 'Reoti Handloom');

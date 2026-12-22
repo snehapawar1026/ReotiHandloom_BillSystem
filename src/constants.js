@@ -20,7 +20,7 @@ export const DEFAULT_SETTINGS = {
   shopGSTIN: '23BDFPA9843J1ZJ', // Madhya Pradesh state code prefix is 23 (Varanasi/UP was 09)
   bankName: 'HDFC',
   bankAccountNo: '99954444444445',
-  bankIFSC: 'HDFC0002089',
+  bankIFSC: 'HDFC0002116',
   bankBranch: 'Maheshwar Branch',
   accountHolderName: 'Reoti Handloom',
   invoicePrefix: 'RH-2026-',

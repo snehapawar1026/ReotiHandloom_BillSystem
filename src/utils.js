@@ -142,19 +142,21 @@ export function calculateTotals(items = [], isInterState = false, courierCharges
 }
 
 export function generateInvoiceNum(prefix = 'RH-2026-', currentInvoices = [], startingNumber = 293) {
-  let startVal = parseInt(startingNumber);
-  if (isNaN(startVal) || startVal < 1) startVal = 293;
+  let startVal = parseInt(startingNumber, 10);
+  if (isNaN(startVal) || startVal < 1) startVal = 1;
   let maxNum = startVal - 1;
 
+  const invPrefix = (prefix || '').trim();
   if (Array.isArray(currentInvoices)) {
     currentInvoices.forEach(inv => {
       if (inv && inv.invoiceNo) {
-        // Match trailing digits regardless of prefix variation
-        const match = inv.invoiceNo.match(/(\d+)$/);
-        if (match) {
-          const numPart = parseInt(match[1], 10);
-          if (!isNaN(numPart) && numPart > maxNum) {
-            maxNum = numPart;
+        if (!invPrefix || inv.invoiceNo.startsWith(invPrefix)) {
+          const match = inv.invoiceNo.match(/(\d+)$/);
+          if (match) {
+            const numPart = parseInt(match[1], 10);
+            if (!isNaN(numPart) && numPart > maxNum) {
+              maxNum = numPart;
+            }
           }
         }
       }
@@ -163,4 +165,64 @@ export function generateInvoiceNum(prefix = 'RH-2026-', currentInvoices = [], st
 
   const nextNum = maxNum + 1;
   return `${prefix}${String(nextNum).padStart(4, '0')}`;
+}
+
+export function formatDisplayDate(dateStr) {
+  if (!dateStr) return '';
+  const parts = String(dateStr).split('T')[0].split('-');
+  if (parts.length === 3 && parts[0].length === 4) {
+    return `${parts[2]}/${parts[1]}/${parts[0]}`;
+  }
+  return dateStr;
+}
+
+export function isCreditNoteDoc(inv) {
+  if (!inv) return false;
+  return Boolean(
+    inv.isCreditNote ||
+    inv.storeMode === 'reoti_cn' ||
+    (inv.invoiceNo && inv.invoiceNo.toUpperCase().includes('CN'))
+  );
+}
+
+export function getInvoiceSareeQty(inv) {
+  if (!inv) return 0;
+  const items = inv.items || [];
+  const sumQty = items.reduce((s, it) => s + (parseFloat(it.qty) || 0), 0);
+  if (inv.totalQuantity !== undefined && inv.totalQuantity !== null && inv.totalQuantity !== '') {
+    return parseFloat(inv.totalQuantity) || 0;
+  }
+  return sumQty > 0 ? sumQty : 1;
+}
+
+/**
+ * Checks whether a Credit Note references a given original Tax Invoice.
+ * Supports exact invoice number match (e.g. "RH-2026-0303") as well as
+ * numeric suffix entries (e.g. "325" matching "RH-2026-0325").
+ */
+export function matchCreditNoteToInvoice(cn, inv) {
+  if (!cn || !inv) return false;
+  if (!isCreditNoteDoc(cn) || isCreditNoteDoc(inv) || inv.isPurchaseNote) return false;
+
+  const orig = (cn.originalInvoiceNo || '').trim().toUpperCase();
+  const invNo = (inv.invoiceNo || '').trim().toUpperCase();
+  if (!orig || !invNo) return false;
+
+  if (orig === invNo) return true;
+
+  // Handle numeric-only references like "325" -> "RH-2026-0325"
+  if (/^\d+$/.test(orig)) {
+    const padded = orig.padStart(4, '0');
+    const suffixMatch = invNo.endsWith(`-${orig}`) || invNo.endsWith(`-${padded}`);
+    if (suffixMatch) {
+      const cnCust = (cn.customerName || '').trim().toLowerCase();
+      const invCust = (inv.customerName || '').trim().toLowerCase();
+      if (cnCust && invCust) {
+        return cnCust === invCust;
+      }
+      return true;
+    }
+  }
+
+  return false;
 }

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Save, CheckCircle, HelpCircle } from 'lucide-react';
+import { Save, CheckCircle, HelpCircle, Download, ShieldCheck, Database } from 'lucide-react';
 
 export default function SettingsPanel({ settings = {}, onSave }) {
   const [form, setForm] = useState({ ...settings });
@@ -219,6 +219,64 @@ export default function SettingsPanel({ settings = {}, onSave }) {
               placeholder="Terms to display on the invoice footer. Add one item per line."
             />
           </div>
+        </div>
+      </div>
+
+      {/* 3. Database Security, Auto-Backup & Export */}
+      <div className="border-top pt-4 mt-2">
+        <h3 className="brand-heading text-gold mb-2" style={{ fontSize: '1.15rem', display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <ShieldCheck size={20} color="#10b981" /> 3. Data Safety, Real-Time Backup & Database Protection (डेटाबेस सुरक्षा)
+        </h3>
+        <p className="text-muted mb-4" style={{ fontSize: '0.85rem' }}>
+          आपका पूरा डेटा (सभी बिल, खाता बही लेजर, स्टॉक और सेटिंग्स) SQLite डेटाबेस और ऑटो-सिंक बैकअप में 100% सुरक्षित रहता है।
+        </p>
+
+        <div className="grid-3 gap-3 mb-4">
+          <div style={{ backgroundColor: 'rgba(16, 185, 129, 0.08)', border: '1px solid rgba(16, 185, 129, 0.25)', borderRadius: '8px', padding: '12px' }}>
+            <div style={{ fontWeight: '700', color: '#10b981', display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '4px' }}>
+              <Database size={16} /> SQLite Database
+            </div>
+            <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+              🟢 WAL Crash-Proof Mode Active. बिजली जाने या सिस्टम बंद होने पर भी डेटा करप्ट नहीं होता।
+            </div>
+          </div>
+
+          <div style={{ backgroundColor: 'rgba(212, 175, 55, 0.08)', border: '1px solid rgba(212, 175, 55, 0.25)', borderRadius: '8px', padding: '12px' }}>
+            <div style={{ fontWeight: '700', color: 'var(--gold-color)', display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '4px' }}>
+              🛡️ Live Auto-Backup
+            </div>
+            <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+              🟢 हर नया बिल बनते ही <code style={{ color: '#fbbf24' }}>bills_backup.json</code> और दैनिक स्नैपशॉट में तुरंत मिरर होता है।
+            </div>
+          </div>
+
+          <div style={{ backgroundColor: 'rgba(139, 92, 246, 0.08)', border: '1px solid rgba(139, 92, 246, 0.25)', borderRadius: '8px', padding: '12px' }}>
+            <div style={{ fontWeight: '700', color: '#a855f7', display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '4px' }}>
+              🗄️ Permanent Archive
+            </div>
+            <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+              🟢 अगर कोई बिल कभी हटाया भी जाए, तो वह अंदरूनी आर्काइव टेबल में हमेशा सुरक्षित रहता है।
+            </div>
+          </div>
+        </div>
+
+        <div className="d-flex gap-3 flex-wrap">
+          <a
+            href="/api/backup/download?type=json"
+            download
+            className="btn btn-secondary btn-sm"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', textDecoration: 'none' }}
+          >
+            <Download size={15} /> 📥 Download Backup JSON File (डेटा बैकअप डाउनलोड करें)
+          </a>
+          <a
+            href="/api/backup/download?type=sqlite"
+            download
+            className="btn btn-secondary btn-sm"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', textDecoration: 'none' }}
+          >
+            <Download size={15} /> 📥 Download SQLite File (.sqlite)
+          </a>
         </div>
       </div>
     </form>
